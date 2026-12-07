@@ -8,8 +8,8 @@ from pathlib import Path
 
 from .aggregate_cache import AggregateCache, CacheRefreshError
 from .config import load_replay_start
-from .replay import DEFAULT_STORE, run_backfill, run_next_day
-from .report import ReportDateError, build_day, format_report
+from .replay import DEFAULT_STORE, run_backfill, run_next_day, save_day
+from .report import ReportDateError, build_day
 
 log = logging.getLogger("prime")
 
@@ -37,7 +37,7 @@ def main() -> int:
         log.info("Запуск: %s", args)
         cache = AggregateCache()
         if args.command == "report":
-            print(format_report(build_day(args.date, cache=cache)))
+            print(save_day(build_day(args.date, cache=cache)))
         elif args.command == "replay":
             result = run_next_day(load_replay_start(), cache=cache)
             if result:

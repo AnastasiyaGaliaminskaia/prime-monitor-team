@@ -88,6 +88,28 @@ def _incidents_before(
     return open_incidents
 
 
+
+def day_checks(row: pd.Series) -> list[dict]:
+    """Показать исходные проверки платёжного дня и сверку подписок."""
+    payment_quality = row["payment_quality"]
+    subscription_quality = row["subscription_quality"]
+    checks = [
+        ("Платежи в источнике", "payment_hours", lambda v: v > 0, "Есть данные об оплате."),
+        ("Покрытие суток", "payment_hours", lambda v: v == 24, "Платежи есть во всех 24 часах UTC."),
+        ("Записи о сессиях", "has_sessions", bool, "За день есть записи о сессиях."),
+        ("Суммы успешных платежей", "bad_amounts", lambda v: v == 0, "Неположительных и пустых сумм нет."),
+    ]
+    clean = pd.notna(payment_quality) and payment_quality == "ok"
+    items = []
+    for name, field, passed, detail in checks:
+        value = row.get(field)
+        ok = passed(value) if pd.notna(value) else clean
+        items.append({"name": name, "ok": bool(ok), "detail": detail})
+    items.append({"name": "Завершения подписок", "ok": bool(pd.notna(subscription_quality) and subscription_quality == "reconciled"),
+                  "detail": REASONS.get(subscription_quality, "Число завершений сверено по каналам.")})
+    return items
+
+
 def iter_reports(
     start: date, end: date, *, open_incidents: set[str] | None = None, cache: AggregateCache | None = None,
 ):
@@ -136,6 +158,7 @@ def iter_reports(
             "channel_factors": by_channel,
             "cbr_rate": load_cbr_rate(report_date),
             "imoex": load_imoex(report_date),
+            "quality_checks": day_checks(daily.loc[pd.Timestamp(day)]),
             "alert_assessments": assessments,
             "new_alerts": alert_details(assessments, new, channels.loc[channels["day"].eq(pd.Timestamp(day))]),
         }
