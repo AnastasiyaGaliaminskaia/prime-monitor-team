@@ -29,7 +29,7 @@ def get_engine() -> Engine:
             "которую выдал бот курса по команде /db."
         )
 
-    return create_engine(dsn)
+    return create_engine(dsn, connect_args={'connect_timeout': 8})
 
 
 def load_replay_start() -> date:
