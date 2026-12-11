@@ -1,0 +1,8 @@
+[Unit]
+Description=PRIME report failure notification
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/prime-monitor-team
+ExecStart=%h/prime-monitor-team/.venv/bin/python -m prime.monitor notify-failure
+UMask=0077

@@ -1,0 +1,12 @@
+[Unit]
+Description=PRIME local dashboard
+
+[Service]
+WorkingDirectory=%h/prime-monitor-team
+ExecStart=%h/prime-monitor-team/.venv/bin/python -m prime.preview
+Restart=on-failure
+RestartSec=15s
+UMask=0077
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,9 @@
+[Unit]
+Description=PRIME scheduled report
+OnFailure=prime-failure.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/prime-monitor-team
+ExecStart=%h/prime-monitor-team/.venv/bin/python -m prime.monitor replay --scheduled --send
+UMask=0077
