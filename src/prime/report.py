@@ -175,7 +175,7 @@ def iter_reports(
             "imoex": load_imoex(report_date),
             "quality_checks": day_checks(daily.loc[pd.Timestamp(day)]),
             "alert_assessments": assessments,
-            "new_alerts": alert_details(assessments, new, channels.loc[channels["day"].eq(pd.Timestamp(day))]),
+            "new_alerts": alert_details(assessments, new, channels, daily=daily, day=day),
         }
         log.info("Отчёт за %s рассчитан по %d дням витрины", report_date, len(daily))
         checks = row["quality_checks"]

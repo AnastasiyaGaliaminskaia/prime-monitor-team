@@ -14,12 +14,15 @@ RULES = {
 }
 
 
+def _baseline_days(day: pd.Timestamp) -> list[pd.Timestamp]:
+    return [day - pd.Timedelta(weeks=n) for n in range(1, LOOKBACK_WEEKS + 1)]
+
+
 def detect_anomalies(daily: pd.DataFrame, day: date, thresholds: dict[str, float] | None = None) -> dict:
     """Сравнить день с предыдущими восемью одноимёнными днями недели."""
     day = pd.Timestamp(day)
     current = daily.reindex([day]).iloc[0]
-    baseline_days = [day - pd.Timedelta(weeks=n) for n in range(1, LOOKBACK_WEEKS + 1)]
-    same_weekday = daily.reindex(baseline_days)
+    same_weekday = daily.reindex(_baseline_days(day))
     result = {}
 
     for metric, (quality, valid, direction, minimum_change) in RULES.items():
@@ -61,12 +64,46 @@ def update_incidents(
     return still_open, new_incidents
 
 
-def alert_details(assessments: dict, new: list[str], channels: pd.DataFrame) -> list[dict]:
-    """Подготовить новые события и разбивку по ведущему каналу завершений."""
+def _leading_channel(daily: pd.DataFrame, channels: pd.DataFrame, day: date) -> dict:
+    """Выбрать канал с наибольшим превышением собственной медианы."""
+    current = pd.Timestamp(day)
+    window = daily.reindex([current, *_baseline_days(current)])
+    valid = window["subscription_quality"].eq("reconciled") & window["ended_subscriptions"].notna()
+    totals = window.loc[valid, "ended_subscriptions"]
+    rows = channels.loc[channels["day"].isin(totals.index)]
+    if rows.empty or current not in totals.index:
+        return {}
+
+    # Отсутствие канала означает ноль только за сутки с полной разбивкой.
+    counts = rows.pivot(index="day", columns="channel", values="ended_subs").fillna(0)
+    counts = counts.loc[counts.sum(axis=1).eq(totals.reindex(counts.index))]
+    if current not in counts.index or len(counts) - 1 < MIN_COMPARABLE_DAYS:
+        return {}
+
+    observed = counts.loc[current]
+    expected = counts.drop(index=current).median()
+    excess = (observed - expected).clip(lower=0)
+    positive_total = excess.sum()
+    if positive_total == 0:
+        return {}
+
+    # При равенстве вкладов выбираем первый канал по алфавиту.
+    top = excess.sort_index().idxmax()
+    return {
+        "channel": str(top),
+        "channel_count": int(observed[top]),
+        "channel_expected": float(expected[top]),
+        "channel_excess": float(excess[top]),
+        "channel_contribution": float(excess[top] / positive_total),
+    }
+
+
+def alert_details(
+    assessments: dict, new: list[str], channels: pd.DataFrame, *, daily: pd.DataFrame, day: date,
+) -> list[dict]:
+    """Дополнить только новые инциденты, не меняя правила их открытия."""
     alerts = [{"metric": metric, **assessments[metric]} for metric in new]
     for alert in alerts:
-        if alert["metric"] == "ended_subscriptions" and not channels.empty:
-            top = channels.sort_values(["ended_subs", "channel"], ascending=[False, True]).iloc[0]
-            alert["channel"] = str(top["channel"])
-            alert["channel_count"] = int(top["ended_subs"])
+        if alert["metric"] == "ended_subscriptions":
+            alert.update(_leading_channel(daily, channels, day))
     return alerts

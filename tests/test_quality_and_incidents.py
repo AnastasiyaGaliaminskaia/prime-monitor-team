@@ -42,7 +42,11 @@ class DataQualityTests(unittest.TestCase):
         daily["payments_complete"] = daily["payment_quality"].eq("ok")
         daily["revenue"] = daily["total_revenue"]
         daily["average_payment"] = daily["revenue"] / daily["payments_count"]
-        channels = pd.DataFrame({"day": spikes, "channel": "partner_telecom", "ended_subs": 13800})
+        channels = pd.concat([
+            pd.DataFrame({"day": days, "channel": "organic", "ended_subs": 200}),
+            pd.DataFrame({"day": days, "channel": "partner_telecom",
+                          "ended_subs": daily["ended_subs"].to_numpy() - 200}),
+        ], ignore_index=True)
         payments = daily[["total_revenue", "payments_count"]].assign(day=days, channel="organic")
         payments = payments[daily["payments_complete"]].reset_index(drop=True)
 
