@@ -6,8 +6,8 @@ import pandas as pd
 
 
 def revenue(payments: list[dict]) -> float:
-    """Выручка: сумма списаний."""
-    return sum(p["amount"] for p in payments)
+    """Сумма успешных списаний. Старые записи без ключа status уже отфильтрованы."""
+    return sum(p["amount"] for p in payments if p.get("status", "success") == "success")
 
 
 def _calendar_period(daily: pd.DataFrame, start: date, end: date) -> pd.DataFrame:
@@ -110,7 +110,11 @@ def period_metrics(
         else:
             failed = int(attempts["failed_attempts"].sum())
             completed = int(attempts["completed_attempts"].sum())
-            if completed:
+            invalid = (attempts["failed_attempts"].lt(0)
+                       | (attempts["failed_attempts"] + period["payments_count"]).gt(attempts["completed_attempts"]))
+            if invalid.any():
+                issues["failed_payment_rate"] = {"period": "invalid_payment_attempt_counts"}
+            elif completed:
                 failed_payment_rate = failed / completed
             else:
                 issues["failed_payment_rate"] = {"period": "no_completed_payment_attempts"}

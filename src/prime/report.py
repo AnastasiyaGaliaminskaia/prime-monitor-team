@@ -36,6 +36,7 @@ REASONS = {
     "no_successful_payments": "нет успешных платежей",
     "missing_first_payment_counts": "нет данных о первых успешных платежах",
     "missing_payment_attempt_counts": "нет данных о попытках списания",
+    "invalid_payment_attempt_counts": "число попыток не согласуется с результатами списаний",
     "no_completed_payment_attempts": "нет завершённых попыток списания",
     "missing_churn_cohort": "нет стартовой когорты подписок",
     "invalid_churn_cohort": "некорректные размеры когорты оттока",
