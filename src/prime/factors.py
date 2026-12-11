@@ -54,6 +54,42 @@ def weekly_revenue_factors(daily: pd.DataFrame, report_date: date) -> dict:
     }
 
 
+def three_factor_revenue(daily: pd.DataFrame, report_date: date) -> dict:
+    """Разделить вклад числа платежей на базу и частоту за две полные недели."""
+    total = weekly_revenue_factors(daily, report_date)
+    issues = total["issues"].copy()
+    result = {"issues": issues, "base_effect": None, "frequency_effect": None,
+              "average_payment_effect": None}
+    for label, start in (("previous", total["previous_start"]), ("current", total["current_start"])):
+        days = daily.reindex(index=pd.date_range(start, periods=7),
+                             columns=["active_subs_eod", "subscription_quality"])
+        base = days["active_subs_eod"]
+        key = label + "_week"
+        if key in issues:
+            continue
+        if not days["subscription_quality"].fillna("").eq("reconciled").all() or base.isna().any():
+            issues[key] = {"period": "incomplete_active_base"}
+        elif base.lt(0).any() or base.mean() == 0:
+            issues[key] = {"period": "invalid_active_base"}
+        else:
+            count = total[label + "_payment_count"]
+            result[label] = (float(base.mean()), count / float(base.mean()), total[label + "_revenue"] / count)
+    if issues:
+        return result
+
+    a0, f0, p0 = result["previous"]
+    a1, f1, p1 = result["current"]
+    base_effect = (a1 - a0) * f0 * p0
+    frequency_effect = a1 * (f1 - f0) * p0
+    average_effect = a1 * f1 * (p1 - p0)
+    delta = total["current_revenue"] - total["previous_revenue"]
+    if not isclose(base_effect + frequency_effect + average_effect, delta, rel_tol=0, abs_tol=.01):
+        raise ArithmeticError("Вклады трёх факторов не сходятся с изменением выручки")
+    result.update(base_effect=base_effect, frequency_effect=frequency_effect,
+                  average_payment_effect=average_effect)
+    return result
+
+
 def channel_revenue_factors(channel_daily: pd.DataFrame, total: dict) -> dict:
     """Разложить изменение выручки по каналам и уточнить ведущий вклад."""
     r0, r1 = total["previous_revenue"], total["current_revenue"]
