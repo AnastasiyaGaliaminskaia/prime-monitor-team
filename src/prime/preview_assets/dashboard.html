@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ПРАЙМ / Мониторинг подписок</title>
+  <link rel="stylesheet" href="/preview.css">
+  <script src="/preview.js" defer></script>
+</head>
+<body>
+  <main>
+    <header class="page-head">
+      <div><h1>Показатели ПРАЙМ</h1><p class="subtle" id="period-label"></p></div>
+      <div class="controls">
+        <label>День данных (UTC) <select id="report-date" disabled></select></label>
+        <button id="latest" type="button" disabled>Последний полный день</button>
+      </div>
+    </header>
+    <p id="error" role="alert" hidden></p>
+    <p id="latest-status" class="subtle" role="status" hidden></p>
+    <p id="loading" role="status">Загрузка отчёта…</p>
+    <div id="dashboard" hidden>
+      <section class="overview" aria-labelledby="summary-heading">
+        <div class="section-head">
+          <div><h2 id="summary-heading">Сводка</h2><p id="comparison-label" class="subtle"></p></div>
+          <div id="card-period" class="segments" role="group" aria-label="Период сводки, качества и аномалий">
+            <button type="button" data-period="day" aria-pressed="true">За день</button>
+            <button type="button" data-period="week" aria-pressed="false">За 7 дней</button>
+          </div>
+        </div>
+        <div class="metrics" id="metrics"></div>
+        <p id="metric-note" class="subtle" hidden></p>
+        <p id="cbr-rate" class="subtle" hidden></p>
+      </section>
+      <div class="main-grid"><div class="stack">
+        <section class="panel trend">
+          <div class="section-head">
+            <div><h2 id="trend-title">Динамика</h2><p id="trend-range" class="subtle"></p></div>
+            <label>Период графика <select id="range-select">
+              <option value="7">7 дней</option><option value="30" selected>30 дней</option>
+              <option value="90">90 дней</option><option value="all">Вся история</option>
+            </select></label>
+          </div>
+          <div class="chart-wrap" id="trend-wrap">
+            <canvas id="trend-chart" role="img" tabindex="0" aria-describedby="chart-caption point-detail"></canvas>
+          </div>
+          <p id="point-detail" class="point-detail" aria-live="polite"></p>
+          <p id="chart-caption" class="subtle"></p>
+        </section>
+        <section class="panel factors">
+          <h2>Что изменило выручку</h2>
+          <p id="factor-period" class="subtle"></p>
+          <div class="chart-wrap" id="factor-wrap"><canvas id="factor-chart" role="img"></canvas></div>
+          <p id="factor-detail" class="subtle"></p>
+          <table id="factor-values"><tbody></tbody></table>
+        </section></div><div class="stack">
+        <section class="panel quality">
+          <div class="section-head"><div><h2>Качество данных</h2><p id="check-date" class="subtle"></p></div><strong id="check-count"></strong></div>
+          <ul id="failed-checks"></ul>
+          <p id="quality-summary" class="subtle"></p>
+          <details id="passed-details"><summary id="passed-summary">Пройденные проверки</summary><ul id="checks"></ul></details>
+        </section>
+        <section class="panel events-panel">
+          <div class="section-head">
+            <h2>Аномалии</h2>
+            <div class="controls">
+              <select id="event-range" aria-label="Период аномалий">
+                <option value="scope">Период сводки</option><option value="all">Вся история до выбранного дня</option>
+              </select>
+              <select id="event-filter" aria-label="Тип аномалии">
+                <option value="all">Все события</option><option value="business">Бизнес</option><option value="quality">Качество</option>
+              </select>
+            </div>
+          </div>
+          <p id="events-range" class="subtle"></p>
+          <div id="events"></div>
+        </section>
+      </div></div>
+    </div>
+  </main>
+</body>
+</html>
