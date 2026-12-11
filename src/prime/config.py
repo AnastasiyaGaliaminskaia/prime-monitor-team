@@ -7,10 +7,32 @@
 """
 
 import os
+import re
 from datetime import date
+from math import isfinite
 
 from dotenv import find_dotenv, load_dotenv
 from sqlalchemy import Engine, create_engine
+
+
+def load_schema() -> str:
+    load_dotenv(find_dotenv(usecwd=True))
+    schema = os.getenv("PRIME_SCHEMA", "prime")
+    if not re.fullmatch(r"[a-zA-Z_][a-zA-Z_0-9]{0,62}", schema):
+        raise ValueError("PRIME_SCHEMA должна быть именем схемы PostgreSQL.")
+    return schema
+
+
+def load_alert_thresholds(defaults: dict[str, float]) -> dict[str, float]:
+    load_dotenv(find_dotenv(usecwd=True))
+    thresholds = {}
+    for metric, default in defaults.items():
+        name = f"PRIME_ALERT_{metric.upper()}_PCT"
+        value = float(os.getenv(name, str(default * 100)))
+        if not isfinite(value) or value <= 0:
+            raise ValueError(f"{name} должен быть положительным числом.")
+        thresholds[metric] = value / 100
+    return thresholds
 
 
 def get_engine() -> Engine:

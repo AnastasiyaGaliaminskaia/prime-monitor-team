@@ -14,7 +14,7 @@ RULES = {
 }
 
 
-def detect_anomalies(daily: pd.DataFrame, day: date) -> dict:
+def detect_anomalies(daily: pd.DataFrame, day: date, thresholds: dict[str, float] | None = None) -> dict:
     """Сравнить день с предыдущими восемью одноимёнными днями недели."""
     day = pd.Timestamp(day)
     current = daily.reindex([day]).iloc[0]
@@ -34,6 +34,7 @@ def detect_anomalies(daily: pd.DataFrame, day: date) -> dict:
 
         expected = median(history)
         mad = median(abs(history - expected))
+        minimum_change = minimum_change if thresholds is None else thresholds[metric]
         threshold = max(abs(expected) * minimum_change, 4 * mad)
         deviation = observed - expected if direction == "up" else expected - observed
         result[metric] = {

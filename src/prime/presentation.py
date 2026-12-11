@@ -2,6 +2,7 @@
 import json
 from datetime import date, timedelta
 from functools import lru_cache
+from statistics import median
 
 from .replay import saved_reports
 from .report import METRICS, REASONS
@@ -14,6 +15,11 @@ ALERT_TITLES = {
     "revenue": "Падение выручки",
     "average_payment": "Рост среднего платежа",
     "ended_subscriptions": "Рост числа завершённых подписок",
+}
+ALERT_ACTIONS = {
+    "revenue": "Проверьте число успешных платежей и средний платёж.",
+    "average_payment": "Проверьте цены тарифов и состав успешных платежей.",
+    "ended_subscriptions": "Проверьте причины завершений и затронутые каналы.",
 }
 
 
@@ -59,30 +65,42 @@ def issues_text(issues):
 def _events(rows):
     events = []
     quality = None
+    quality_failures = {}
     for row in rows:
         day = row["day"]
         failures = [item["name"] for item in row.get("quality_checks", ()) if not item["ok"]]
         if failures:
-            if quality is not None and date.fromisoformat(day) - DAY == date.fromisoformat(quality["last_date"]):
+            if (
+                quality is not None
+                and date.fromisoformat(day) - DAY == date.fromisoformat(quality["last_date"])
+                and quality_failures.keys() >= set(failures)
+            ):
                 quality["last_date"] = day
             else:
+                quality_failures = {}
                 quality = {
                     "id": f"{day}:quality", "date": day, "last_date": day, "type": "quality",
-                    "title": "Неполные или некорректные данные", "detail": ", ".join(failures) + ".",
-                    "action": "Проверьте дневную выгрузку за эту дату.",
+                    "title": "Неполные или некорректные данные",
+                    "action": "Проверьте дневные выгрузки.",
                 }
                 events.append(quality)
+            quality_failures.update(dict.fromkeys(failures))
+            quality["detail"] = ", ".join(quality_failures) + "."
         else:
             quality = None
         for alert in row.get("new_alerts", ()):
             key = alert["metric"]
-            detail = f"{number(alert['observed'], 2)} при обычном значении {number(alert['expected'], 2)}."
+            observed, expected = alert["observed"], alert["expected"]
+            digits, unit = (0, " подписок") if key == "ended_subscriptions" else (2, " ₽")
+            change = compare(observed, expected)
+            delta = f" ({change:+.1f}%)".replace(".", ",") if change is not None else ""
+            detail = f"{number(observed, digits)}{unit} при обычном значении {number(expected, digits)}{unit}{delta}."
             if "channel" in alert:
                 detail += f" Ведущий канал: {alert['channel']} ({alert['channel_count']} завершений)."
             events.append({
                 "id": f"{day}:{key}", "date": day, "last_date": day, "type": "business",
                 "title": ALERT_TITLES.get(key, key), "detail": detail,
-                "action": "Посмотрите динамику и данные за эту дату.",
+                "action": ALERT_ACTIONS.get(key, "Посмотрите динамику и данные за эту дату."),
             })
     return events
 
@@ -90,52 +108,103 @@ def _events(rows):
 @lru_cache(maxsize=1)
 def _demo_reports():
     rows = json.loads((ASSETS / "demo_history.json").read_text(encoding="utf-8"))
+    for index, row in enumerate(rows):
+        complete = row["revenue"] is not None
+        row["new_paying_clients"] = 460 + index * 7 if complete else None
+        row["failed_payments"] = 810 + index * 9 if complete else None
+        row["starting_subscriptions"] = rows[index - 1]["active_subscriptions"] if index else 562200
+        row.update(_demo_period([row]))
+
     demo = []
     for index, row in enumerate(rows):
         day = date.fromisoformat(row["date"])
         recent = rows[max(0, index - 6):index + 1]
-        complete = len(recent) == 7 and all(item["revenue"] is not None for item in recent)
-        revenue = sum(item["revenue"] for item in recent) if complete else None
-        payments = sum(item["payments_count"] for item in recent) if complete else None
+        weekly = _demo_period(recent) if len(recent) == 7 else {}
+        previous = _demo_period(rows[index - 13:index - 6]) if index >= 13 else {}
+        factors = {}
+        if weekly.get("revenue") is not None and previous.get("revenue") is not None:
+            count = (weekly["payments_count"] - previous["payments_count"]) * previous["average_payment"]
+            factors = dict(zip(FACTOR_KEYS, (previous["revenue"], count,
+                           weekly["revenue"] - previous["revenue"] - count, weekly["revenue"])))
+        checks = [
+            {"name": "Покрытие суток", "ok": row["revenue"] is not None,
+             "detail": "24 часа UTC" if row["revenue"] is not None else "Нет выгрузки платежей за часть суток."},
+            {"name": "Снимок активных подписок", "ok": True, "detail": "Снимок на конец дня доступен."},
+        ]
+        alerts = []
+        if row["date"] == "2026-08-22":
+            alerts.append({"metric": "ended_subscriptions", "observed": row["ended_subscriptions"],
+                           "expected": median(item["ended_subscriptions"] for item in rows[index - 21:index:7])})
         demo.append({
             "report_date": (day + DAY).isoformat(), "day": day.isoformat(),
-            "day_metrics": row,
-            "week_metrics": {
-                "revenue": revenue, "payments_count": payments,
-                "average_payment": revenue / payments if payments else None,
-                "active_subscriptions": row["active_subscriptions"] if len(recent) == 7 else None,
-            },
-            "quality_checks": [{"name": "Покрытие суток", "ok": row["revenue"] is not None,
-                                "detail": "Демонстрационная проверка платежей."}],
+            "day_metrics": row, "week_metrics": weekly,
+            "factors": factors, "quality_checks": checks, "new_alerts": alerts,
         })
     return demo
 
 
+def _demo_period(rows):
+    result = {
+        "active_subscriptions": rows[-1]["active_subscriptions"],
+        "churn_rate": sum(row["ended_subscriptions"] for row in rows) / rows[0]["starting_subscriptions"],
+    }
+    if all(row["revenue"] is not None for row in rows):
+        revenue = sum(row["revenue"] for row in rows)
+        payments = sum(row["payments_count"] for row in rows)
+        failed = sum(row["failed_payments"] for row in rows)
+        result.update(revenue=revenue, payments_count=payments, average_payment=revenue / payments,
+                      new_paying_clients=sum(row["new_paying_clients"] for row in rows),
+                      failed_payment_rate=failed / (payments + failed))
+    else:
+        result["issues"] = {
+            key: {row["date"]: "incomplete_coverage" for row in rows if row["revenue"] is None}
+            for key in ("revenue", "payments_count", "average_payment", "new_paying_clients", "failed_payment_rate")
+        }
+    return result
+
+
 def _render(rows, selected, mode):
     if not rows:
-        raise ValueError("Нет готовых отчётов. Выполните prime backfill --start 2026-08-19 --end 2026-08-24.")
+        raise ValueError(
+            "В витрине пока нет отчётов. Для первичной загрузки выполните "
+            "uv run python -m prime.monitor sync --start 2026-08-08 --end 2026-08-30."
+        )
     by_day = {row["day"]: row for row in rows}
     first, last = rows[0], rows[-1]
+    latest_complete = next((
+        item for item in reversed(rows)
+        if item.get("quality_checks") and all(check["ok"] for check in item["quality_checks"])
+        and all(metric_value(item["day_metrics"], key) is not None for key in METRICS)
+    ), None)
     if selected is None:
-        row = next((item for item in reversed(rows)
-                    if item.get("quality_checks") and all(check["ok"] for check in item["quality_checks"])), last)
+        row = latest_complete or last
     else:
         row = by_day.get(selected.isoformat())
         if row is None:
             raise ValueError(f"За {label(selected)} нет сохранённого отчёта. "
                              f"Границы витрины: {label(first['day'])} – {label(last['day'])}.")
     day = date.fromisoformat(row["day"])
+    week_start = day - WEEK + DAY
+    week_checks = []
+    for offset in range(7):
+        key = (week_start + offset * DAY).isoformat()
+        checks = by_day.get(key, {}).get("quality_checks") or []
+        week_checks.append({
+            "date": key, "total": len(checks), "failed": [check["name"] for check in checks if not check["ok"]],
+        })
     prior = by_day.get((day - DAY).isoformat(), {})
     prior_week = by_day.get((day - WEEK).isoformat(), {})
+    previous_day = row.get("previous_day_metrics", prior.get("day_metrics", {}))
+    previous_week = row.get("previous_week_metrics", prior_week.get("week_metrics", {}))
     metrics = []
     for key, (name, kind) in METRICS.items():
         current = metric_value(row["day_metrics"], key)
         current_week = metric_value(row["week_metrics"], key)
         metrics.append({
             "key": key, "name": name, "unit": UNITS[kind], "value": current,
-            "change": compare(current, metric_value(prior.get("day_metrics", {}), key)),
+            "change": compare(current, metric_value(previous_day, key)),
             "week_value": current_week,
-            "week_change": compare(current_week, metric_value(prior_week.get("week_metrics", {}), key)),
+            "week_change": compare(current_week, metric_value(previous_week, key)),
             "issues": issues_text(row["day_metrics"].get("issues", {}).get(key, {})),
             "week_issues": issues_text(row["week_metrics"].get("issues", {}).get(key, {})),
         })
@@ -151,7 +220,7 @@ def _render(rows, selected, mode):
     series = [factors.get(key) for key in FACTOR_KEYS]
     factor_issues = [item for section in factors.get("issues", {}).values() for item in issues_text(section)]
     if not factors:
-        factor_issues = [{"date": None, "message": "Факторы доступны в отчётах учебной базы."}]
+        factor_issues = [{"date": None, "message": "Для сравнения нужны данные за две полные недели."}]
     checks = row.get("quality_checks", [])
     rate = row.get("cbr_rate")
     return {
@@ -160,11 +229,15 @@ def _render(rows, selected, mode):
         "cbr": {"rate": rate["rubles_per_usd"], "effective_date": rate["effective_date"]} if rate else None,
         "cbr_status": "ok" if rate else "unavailable",
         "imoex": row.get("imoex"), "channel_factors": row.get("channel_factors"),
-        "checks": checks, "events": events, "new_alerts": [item for item in events if item["date"] == row["day"]],
+        "checks": checks, "week_checks": week_checks, "events": events,
+        "new_alerts": [item for item in events if item["date"] == row["day"]],
         "status": "quality" if any(not item["ok"] for item in checks) else
-                  "business" if any(item["status"] == "anomaly" for item in row.get("alert_assessments", {}).values()) else "normal",
+                  "business" if row.get("new_alerts") or
+                  any(item["status"] == "anomaly" for item in row.get("alert_assessments", {}).values()) else "normal",
         "history": history, "factors": series if all(item is not None for item in series) else None,
-        "factor_issues": factor_issues, "data_bounds": {"min": first["day"], "max": last["day"]},
+        "factor_issues": factor_issues, "saved_days": list(by_day),
+        "latest_complete_day": latest_complete["day"] if latest_complete else None,
+        "data_bounds": {"min": first["day"], "max": last["day"]},
     }
 
 

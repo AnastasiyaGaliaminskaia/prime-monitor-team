@@ -18,9 +18,73 @@ from prime.aggregate_cache import AggregateCache
 from prime.alerts import detect_anomalies
 from prime.analytics_data import _payment_quality, load_payment_channels
 from prime.metrics import payment_totals
+from prime.presentation import _render
 
 
 class DataQualityTests(unittest.TestCase):
+    def test_course_scenarios_from_aggregates_to_report(self):
+        days = pd.date_range("2025-12-01", "2026-08-30")
+        daily = pd.DataFrame({
+            "payment_hours": 24, "has_sessions": True, "bad_amounts": 0,
+            "payments_count": 100, "total_revenue": 27500.0,
+            "ended_subs": 250, "active_subs_eod": 50000, "subscription_quality": "reconciled",
+            "new_subscriptions": 250, "new_paying_clients": 10,
+            "failed_attempts": 0, "completed_attempts": 100,
+        }, index=days)
+        daily.loc["2026-03-01":, "total_revenue"] = 32500.0
+        daily.loc["2026-04-14":"2026-04-15", "payment_hours"] = 0
+        daily.loc["2026-08-30", "payment_hours"] = 12
+        daily.loc["2026-08-29":"2026-08-30", "subscription_quality"] = "no_endings_in_source"
+        spikes = pd.date_range("2026-08-22", "2026-08-23")
+        daily.loc[spikes, "ended_subs"] = 14000
+        daily["ended_subscriptions"] = daily["ended_subs"]
+        daily["payment_quality"] = _payment_quality(daily)
+        daily["payments_complete"] = daily["payment_quality"].eq("ok")
+        daily["revenue"] = daily["total_revenue"]
+        daily["average_payment"] = daily["revenue"] / daily["payments_count"]
+        channels = pd.DataFrame({"day": spikes, "channel": "partner_telecom", "ended_subs": 13800})
+        payments = daily[["total_revenue", "payments_count"]].assign(day=days, channel="organic")
+        payments = payments[daily["payments_complete"]].reset_index(drop=True)
+
+        with (
+            patch.object(report, "load_daily", return_value=(daily, channels)),
+            patch.object(report, "load_payment_channels", return_value=payments),
+            patch.object(report, "load_churn_cohorts", side_effect=lambda periods, **_: dict.fromkeys(periods, (50000, 250))),
+            patch.object(report, "load_cbr_rate", return_value=None),
+            patch.object(report, "load_imoex", return_value=None),
+            patch.object(report.log, "warning"),
+        ):
+            march = report.build_day(date(2026, 3, 2))
+            self.assertAlmostEqual(march["factors"]["average_payment_effect"], 5000)
+            self.assertEqual(march["factors"]["payment_count_effect"], 0)
+            march_view = _render([replay._jsonable(march)], None, "database")
+            revenue = next(item for item in march_view["metrics"] if item["key"] == "revenue")
+            self.assertAlmostEqual(revenue["change"], (32500 - 27500) / 27500 * 100)
+            self.assertIsNotNone(revenue["week_change"])
+
+            april = [row for row, _ in report.iter_reports(date(2026, 4, 15), date(2026, 4, 17))]
+            for row in april[:2]:
+                self.assertIsNone(row["day_metrics"]["revenue"])
+                self.assertEqual(row["new_alerts"], [])
+            april_view = _render(replay._jsonable(april), date(2026, 4, 15), "database")
+            self.assertEqual(len(april_view["events"]), 1)
+            self.assertEqual(april_view["events"][0]["last_date"], "2026-04-15")
+
+            august = [row for row, _ in report.iter_reports(date(2026, 8, 23), date(2026, 8, 24))]
+            self.assertEqual(august[0]["new_alerts"][0]["channel"], "partner_telecom")
+            self.assertEqual(august[1]["new_alerts"], [])
+            final_days = [row for row, _ in report.iter_reports(date(2026, 8, 30), date(2026, 8, 31))]
+            incomplete = final_days[1]
+            self.assertIsNone(incomplete["day_metrics"]["revenue"])
+            self.assertEqual(incomplete["alert_assessments"]["revenue"]["status"], "missing_data")
+            incomplete_view = _render(replay._jsonable(final_days), date(2026, 8, 30), "database")
+            self.assertEqual([event["type"] for event in incomplete_view["new_alerts"]], ["quality"])
+            self.assertIn("Покрытие суток", incomplete_view["new_alerts"][0]["detail"])
+
+            normal = report.build_day(date(2026, 6, 10))
+            self.assertTrue(all(check["ok"] for check in normal["quality_checks"]))
+            self.assertEqual(normal["new_alerts"], [])
+
     def test_missing_hours_do_not_look_like_revenue_drop(self):
         days = pd.date_range("2026-06-01", "2026-08-22")
         daily = pd.DataFrame({
