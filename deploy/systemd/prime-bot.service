@@ -1,0 +1,12 @@
+[Unit]
+Description=PRIME Telegram bot
+
+[Service]
+WorkingDirectory=%h/prime-monitor-team
+ExecStart=%h/prime-monitor-team/.venv/bin/python -m prime.bot --no-schedule
+Restart=on-failure
+RestartSec=15s
+UMask=0077
+
+[Install]
+WantedBy=default.target

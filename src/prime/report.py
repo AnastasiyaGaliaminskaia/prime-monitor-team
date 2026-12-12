@@ -8,6 +8,7 @@ import pandas as pd
 from .aggregate_cache import AggregateCache
 from .alerts import LOOKBACK_WEEKS, RULES, alert_details, detect_anomalies, update_incidents
 from .analytics_data import AFTER_LAST_DAY, FIRST_DAY, load_churn_cohorts, load_daily, load_payment_channels
+from .config import load_alert_thresholds
 from .factors import channel_revenue_factors, weekly_revenue_factors
 from .market_data import load_cbr_rate, load_imoex
 from .metrics import period_metrics
@@ -63,7 +64,8 @@ def build_day(report_date: date, *, cache: AggregateCache | None = None) -> dict
 
 
 def _incidents_before(
-    daily: pd.DataFrame, start: date, end: date, *, cache: AggregateCache | None = None,
+    daily: pd.DataFrame, start: date, end: date, *,
+    thresholds: dict[str, float], cache: AggregateCache | None = None,
 ) -> set[str]:
     """Найти последнее подтверждённое состояние каждого правила до end."""
     open_incidents = set()
@@ -71,7 +73,7 @@ def _incidents_before(
     while unresolved:
         day = end - timedelta(days=1)
         while unresolved and day >= start:
-            assessments = detect_anomalies(daily, day)
+            assessments = detect_anomalies(daily, day, thresholds)
             for metric in tuple(unresolved):
                 status = assessments[metric]["status"]
                 if status in ("normal", "anomaly"):
@@ -88,6 +90,36 @@ def _incidents_before(
     return open_incidents
 
 
+
+def day_checks(row: pd.Series) -> list[dict]:
+    """Показать исходные проверки платёжного дня и сверку подписок."""
+    payment_quality = row["payment_quality"]
+    subscription_quality = row["subscription_quality"]
+    checks = [
+        ("Платежи в источнике", "payment_hours", lambda v: v > 0,
+         "Есть данные об оплате.", "Данные об оплате отсутствуют."),
+        ("Покрытие суток", "payment_hours", lambda v: v == 24,
+         "Платежи есть во всех 24 часах UTC.", "Данные о платежах есть за {value} из 24 часов UTC."),
+        ("Записи о сессиях", "has_sessions", bool,
+         "За день есть записи о сессиях.", "За день нет записей о сессиях."),
+        ("Суммы успешных платежей", "bad_amounts", lambda v: v == 0,
+         "Неположительных и пустых сумм нет.", "Некорректных сумм платежей: {value}."),
+    ]
+    clean = pd.notna(payment_quality) and payment_quality == "ok"
+    items = []
+    for name, field, passed, success, failure in checks:
+        value = row.get(field)
+        available = pd.notna(value)
+        ok = passed(value) if available else clean
+        detail = success if ok else failure.format(value=int(value)) if available else "Нет данных для проверки."
+        items.append({"name": name, "ok": bool(ok), "detail": detail})
+    reconciled = bool(pd.notna(subscription_quality) and subscription_quality == "reconciled")
+    items.append({"name": "Завершения подписок", "ok": reconciled,
+                  "detail": "Число завершений сверено по каналам." if reconciled else
+                  REASONS.get(subscription_quality, "Нет результатов сверки числа завершений.")})
+    return items
+
+
 def iter_reports(
     start: date, end: date, *, open_incidents: set[str] | None = None, cache: AggregateCache | None = None,
 ):
@@ -102,23 +134,30 @@ def iter_reports(
     daily, channels = load_daily(load_start, end, subscriptions=True, cache=cache)
     payments_by_channel = load_payment_channels(max(FIRST_DAY, start - timedelta(days=14)), end, cache=cache)
     dates = [start + timedelta(days=i) for i in range((end - start).days + 1)]
+    thresholds = load_alert_thresholds({metric: rule[3] for metric, rule in RULES.items()})
     periods = list(dict.fromkeys(
-        (report_date - timedelta(days=length), report_date)
+        (period_end - timedelta(days=length), period_end)
         for report_date in dates
         for length in (1, 7)
-        if report_date - timedelta(days=length) >= FIRST_DAY
+        for period_end in (report_date, report_date - timedelta(days=length))
+        if period_end - timedelta(days=length) >= FIRST_DAY
     ))
     cohorts = load_churn_cohorts(periods, cache=cache)
 
     incidents = (
-        _incidents_before(daily, evaluation_start, first_event_day, cache=cache)
+        _incidents_before(daily, evaluation_start, first_event_day, thresholds=thresholds, cache=cache)
         if open_incidents is None else open_incidents
     )
+
+    def metrics_for(period_start, period_end):
+        if period_start < FIRST_DAY:
+            return {}
+        return period_metrics(daily, period_start, period_end, churn_cohort=cohorts.get((period_start, period_end)))
 
     for report_date in dates:
         day = report_date - timedelta(days=1)
         week_start = report_date - timedelta(days=7)
-        assessments = detect_anomalies(daily, day)
+        assessments = detect_anomalies(daily, day, thresholds)
         incidents, new = update_incidents(assessments, incidents)
         factors = weekly_revenue_factors(daily, report_date)
         by_channel = channel_revenue_factors(payments_by_channel, factors)
@@ -126,20 +165,22 @@ def iter_reports(
             "report_date": report_date,
             "day": day,
             "week_start": week_start,
-            "day_metrics": period_metrics(
-                daily, day, report_date, churn_cohort=cohorts.get((day, report_date))
-            ),
-            "week_metrics": period_metrics(
-                daily, week_start, report_date, churn_cohort=cohorts.get((week_start, report_date))
-            ),
+            "day_metrics": period_metrics(daily, day, report_date, churn_cohort=cohorts.get((day, report_date))),
+            "week_metrics": period_metrics(daily, week_start, report_date, churn_cohort=cohorts.get((week_start, report_date))),
+            "previous_day_metrics": metrics_for(day - timedelta(days=1), day),
+            "previous_week_metrics": metrics_for(week_start - timedelta(days=7), week_start),
             "factors": factors,
             "channel_factors": by_channel,
             "cbr_rate": load_cbr_rate(report_date),
             "imoex": load_imoex(report_date),
+            "quality_checks": day_checks(daily.loc[pd.Timestamp(day)]),
             "alert_assessments": assessments,
             "new_alerts": alert_details(assessments, new, channels.loc[channels["day"].eq(pd.Timestamp(day))]),
         }
         log.info("Отчёт за %s рассчитан по %d дням витрины", report_date, len(daily))
+        checks = row["quality_checks"]
+        log.info("Качество за %s UTC: пройдено %d из %d. Новых бизнес-алёртов: %d",
+                 day, sum(check["ok"] for check in checks), len(checks), len(row["new_alerts"]))
         for section in ("day_metrics", "week_metrics", "factors"):
             if row[section]["issues"]:
                 log.warning("Отчёт за %s, %s: %s", report_date, section, row[section]["issues"])

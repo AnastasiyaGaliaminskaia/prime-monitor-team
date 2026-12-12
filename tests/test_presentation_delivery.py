@@ -1,0 +1,194 @@
+"""Проверки стыка командного replay с интерфейсом и рассылкой."""
+import json
+import sqlite3
+import unittest
+from contextlib import closing
+from datetime import date
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import Mock, patch
+
+from prime import bot, monitor, replay, store
+from prime.market_data import ExchangeRate
+from prime.presentation import _render, load_data_day
+from prime.report import METRICS
+
+
+def report_row(day=date(2026, 8, 23), issue=False):
+    from datetime import timedelta
+
+    metrics = {key: 10 for key in METRICS}
+    metrics["churn_rate"] = 0.02
+    metrics["issues"] = {"revenue": {day - timedelta(days=1): "incomplete_coverage"}} if issue else {}
+    if issue:
+        metrics["revenue"] = None
+    return {
+        "report_date": day,
+        "day": day - timedelta(days=1),
+        "day_metrics": metrics,
+        "week_metrics": metrics,
+        "quality_checks": [{"name": "Покрытие суток", "ok": not issue, "detail": "24 часа UTC"}],
+        "cbr_rate": ExchangeRate(day, day, 82.92),
+        "new_alerts": [],
+    }
+
+
+class PresentationTests(unittest.TestCase):
+    def test_first_start_sends_help_before_report_and_keeps_help_available(self):
+        client = Mock(bot_id="test-bot")
+        with (
+            TemporaryDirectory() as folder,
+            patch.object(store, "env", return_value={"PRIME_MONITOR_DB": str(Path(folder) / "telegram.sqlite3")}),
+            patch.object(bot, "load_data_day", return_value=load_data_day(mode="demo")),
+        ):
+            for command in ("/start", "/start", "/help"):
+                bot.handle(client, {"message": {"chat": {"type": "private", "id": 8}, "text": command}})
+
+        first_help, first_report, repeat_report, requested_help = client.message.call_args_list
+        self.assertEqual(first_help.args[1], bot.HELP)
+        self.assertIn("ПРАЙМ за день", first_report.args[1])
+        self.assertIn("reply_markup", first_report.kwargs)
+        self.assertEqual(repeat_report, first_report)
+        self.assertEqual(requested_help, first_help)
+
+    def test_demo_covers_weekly_metrics_factors_and_both_event_types(self):
+        complete = load_data_day(mode="demo")
+        incomplete = load_data_day("2026-08-30", mode="demo")
+        self.assertEqual(complete["day"], "2026-08-29")
+        self.assertTrue(all(item["week_value"] is not None for item in complete["metrics"]))
+        previous, count, average, current = complete["factors"]
+        self.assertAlmostEqual(previous + count + average, current)
+        self.assertEqual([event["type"] for event in incomplete["events"]], ["business", "quality"])
+        self.assertIsNone(incomplete["metrics"][0]["value"])
+        self.assertIsNotNone(incomplete["metrics"][3]["value"])
+
+    def test_bot_callback_edits_original_message_and_marks_active_section(self):
+        client = Mock()
+        with patch.object(bot, "load_data_day", side_effect=lambda day: load_data_day(day, "demo")):
+            bot.handle(client, {"callback_query": {
+                "id": "test", "data": "day:quality:2026-08-30",
+                "message": {"chat": {"type": "private", "id": 8}, "message_id": 25},
+            }})
+        method, = client.call.call_args_list[0].args
+        edited = client.call.call_args_list[0].kwargs
+        self.assertEqual(method, "editMessageText")
+        self.assertEqual(edited["message_id"], 25)
+        self.assertIn("Покрытие суток", edited["text"])
+        keyboard = edited["reply_markup"]["inline_keyboard"]
+        self.assertEqual([button["text"] for row in keyboard for button in row
+                          if button["text"].startswith("✓")], ["✓ За день", "✓ Качество"])
+        client.message.assert_not_called()
+
+    def test_week_scope_persists_across_tabs_and_latest(self):
+        client = Mock()
+        with patch.object(bot, "load_data_day", side_effect=lambda day: load_data_day(day, "demo")):
+            for data in ("day:alerts:2026-08-25", "week:alerts:2026-08-25", "week:quality:latest"):
+                bot.handle(client, {"callback_query": {
+                    "id": "test", "data": data,
+                    "message": {"chat": {"type": "private", "id": 8}, "message_id": 25},
+                }})
+        day, week, latest = [call.kwargs for call in client.call.call_args_list
+                             if call.args == ("editMessageText",)]
+        self.assertNotIn("Рост числа", day["text"])
+        self.assertIn("19.08.2026 – 25.08.2026", week["text"])
+        self.assertIn("Рост числа", week["text"])
+        self.assertIn("23.08.2026 – 29.08.2026", latest["text"])
+        self.assertIn("за 7 из 7 дней", latest["text"])
+        self.assertEqual(latest["reply_markup"]["inline_keyboard"][0][1]["text"], "✓ За 7 дней")
+        client.message.assert_not_called()
+
+    def test_latest_without_complete_days_is_explicit(self):
+        day = date(2026, 8, 23)
+        with TemporaryDirectory() as folder, patch.object(replay, "format_report", return_value="ПРАЙМ"):
+            path = Path(folder) / "reports.sqlite3"
+            replay.save_day(report_row(day, issue=True), path)
+            view = _render(replay.saved_reports(path), None, "database")
+        self.assertEqual(view["day"], "2026-08-22")
+        self.assertIsNone(view["latest_complete_day"])
+        client = Mock()
+        with patch.object(bot, "load_data_day", return_value=view):
+            bot.show(client, 8, "quality", None, period="week")
+        self.assertIn("Полных дней пока нет", client.message.call_args.args[1])
+        self.assertIn("за 1 из 7 дней", client.message.call_args.args[1])
+
+    def test_payload_preserves_dates_and_metrics(self):
+        day = date(2026, 8, 23)
+        with TemporaryDirectory() as folder, patch.object(replay, "format_report", return_value="ПРАЙМ"):
+            path = Path(folder) / "reports.sqlite3"
+            replay.save_day(report_row(day, issue=True), path)
+            rows = replay.saved_reports(path)
+        view = _render(rows, date(2026, 8, 22), "database")
+        self.assertEqual(len(view["metrics"]), 7)
+        self.assertEqual(view["status"], "quality")
+        self.assertEqual(view["metrics"][0]["issues"][0]["date"], "2026-08-22")
+        self.assertEqual(next(item for item in view["metrics"] if item["key"] == "churn_rate")["value"], 2)
+        self.assertEqual(view["cbr"]["rate"], 82.92)
+        json.dumps(view, allow_nan=False)
+
+
+class DeliveryTests(unittest.TestCase):
+    def test_schedule_resumes_first_missing_data_day_after_failure_and_shutdown(self):
+        first = date(2026, 8, 23)
+
+        def rows(start, end, **kwargs):
+            yield report_row(day=start), set()
+
+        with TemporaryDirectory() as folder, patch.object(replay, "format_report", return_value="ПРАЙМ"):
+            path = Path(folder) / "reports.sqlite3"
+            with patch.object(replay, "iter_reports", side_effect=rows):
+                replay.run_next_day(first, path, run_day="2026-12-11")
+                with patch.object(replay, "_save_report", side_effect=RuntimeError("ошибка записи")):
+                    with self.assertRaises(RuntimeError):
+                        replay.run_next_day(first, path, run_day="2026-12-12")
+                self.assertEqual(len(replay.saved_reports(path)), 1)
+                recovered, _ = replay.run_next_day(first, path, run_day="2026-12-15")
+                self.assertEqual(recovered, date(2026, 8, 24))
+                self.assertIsNone(replay.run_next_day(first, path, run_day="2026-12-15"))
+                self.assertEqual(len(replay.saved_reports(path)), 2)
+
+    def test_daily_summary_and_alert_are_separate_and_retry_skips_both(self):
+        client = Mock(bot_id="test-bot")
+        report = load_data_day("2026-08-22", mode="demo")
+        with TemporaryDirectory() as folder, patch.object(store, "env", return_value={
+            "PRIME_MONITOR_DB": str(Path(folder) / "telegram.sqlite3")
+        }):
+            bot.handle(client, {"message": {"chat": {"type": "private", "id": 8}, "text": "/subscribe"}})
+            client.message.reset_mock()
+            self.assertEqual(bot.publish(client, report), 2)
+            self.assertEqual(bot.publish(client, report), 0)
+        summary, alert = client.message.call_args_list
+        self.assertIn("ПРАЙМ за день", summary.args[1])
+        self.assertIn("reply_markup", summary.kwargs)
+        self.assertIn("Рост числа завершённых подписок", alert.args[1])
+
+    def test_retry_delivery_does_not_advance_the_same_scheduled_day(self):
+        day = date(2026, 8, 23)
+
+        def rows(start, end, **kwargs):
+            yield report_row(day=start), set()
+
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "reports.sqlite3"
+            with (
+                patch.object(replay, "iter_reports", side_effect=rows),
+                patch.object(replay, "format_report", return_value="ПРАЙМ"),
+                patch.object(monitor, "load_replay_start", return_value=day),
+                patch.object(monitor, "run_next_day", side_effect=lambda *a, **k: replay.run_next_day(*a, path=path, **k)),
+                patch.object(monitor, "pending_deliveries", side_effect=lambda: replay.pending_deliveries(path)),
+                patch.object(monitor, "mark_delivered", side_effect=lambda day: replay.mark_delivered(day, path)),
+                patch.object(monitor, "load_report", side_effect=lambda day, mode: {"date": str(day)}),
+                patch.object(monitor, "publish", side_effect=[RuntimeError("ошибка отправки"), 1]) as publish,
+            ):
+                with self.assertRaises(RuntimeError):
+                    monitor.replay(Mock(), "2026-12-07")
+                self.assertEqual(replay.pending_deliveries(path), ["2026-08-23"])
+                self.assertIsNone(monitor.replay(Mock(), "2026-12-07"))
+                self.assertEqual(publish.call_count, 2)
+                self.assertEqual(replay.pending_deliveries(path), [])
+                with closing(sqlite3.connect(path)) as conn:
+                    self.assertEqual(conn.execute("SELECT last_date FROM replay_state").fetchone(), ("2026-08-23",))
+                    self.assertEqual(conn.execute("SELECT COUNT(*) FROM report_payloads").fetchone(), (1,))
+
+
+if __name__ == "__main__":
+    unittest.main()

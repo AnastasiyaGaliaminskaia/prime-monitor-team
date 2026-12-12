@@ -7,7 +7,7 @@ import pandas as pd
 from sqlalchemy import text
 
 from .aggregate_cache import AggregateCache
-from .config import get_engine
+from .config import get_engine, load_schema
 
 FIRST_DAY = date(2025, 1, 6)
 AFTER_LAST_DAY = date(2026, 8, 31)
@@ -29,6 +29,7 @@ def _read_aggregates(
     """Открыть соединение только при первом запросе, которого нет в кэше."""
     with ExitStack() as stack:
         conn = None
+        schema = load_schema()
 
         def read(name: str, sql: str, params: dict) -> pd.DataFrame:
             def fetch() -> pd.DataFrame:
@@ -38,9 +39,10 @@ def _read_aggregates(
                     stack.callback(engine.dispose)
                     conn = stack.enter_context(engine.connect())
                     conn.execute(text("SET TIME ZONE 'UTC'"))
-                return pd.read_sql(text(sql), conn, params=params)
+                return pd.read_sql(text(sql.replace("prime.", f'"{schema}".')), conn, params=params)
 
-            return fetch() if cache is None else cache.read(name, params, fetch)
+            cache_name = name if schema == "prime" else f"{name}-{schema}"
+            return fetch() if cache is None else cache.read(cache_name, params, fetch)
 
         yield read
 
