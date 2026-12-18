@@ -5,6 +5,7 @@ from datetime import date, timedelta
 
 import pandas as pd
 
+from . import checks
 from .aggregate_cache import AggregateCache
 from .alerts import DEFAULT_THRESHOLDS, LOOKBACK_WEEKS, RULES, alert_details, detect_anomalies, update_incidents
 from .analytics_data import AFTER_LAST_DAY, FIRST_DAY, load_churn_cohorts, load_daily, load_payment_channels
@@ -25,14 +26,11 @@ METRICS = {
     "churn_rate": ("Доля оттока", "percent"),
 }
 REASONS = {
+    **checks.QUALITY_REASONS,
     "no_payments_in_source": "в источнике нет платежей",
     "no_sessions_in_source": "в источнике нет сессий за сутки",
     "incomplete_coverage": "неполное покрытие платёжного дня",
     "invalid_amount": "некорректная сумма платежа",
-    "invalid_payment_totals": "сумма и число успешных платежей не согласуются",
-    "no_endings_in_source": "в источнике нет завершений подписок",
-    "reconciliation_failed": "число завершений не сходится с разбивкой по каналам",
-    "missing_daily_payment_data": "нет дневных данных о платежах",
     "missing_daily_subscription_data": "нет дневных данных о подписках",
     "missing_active_snapshot": "нет снимка активных подписок",
     "invalid_active_snapshot": "отрицательное число активных подписок",
@@ -96,32 +94,8 @@ def _incidents_before(
     return open_incidents
 
 
-
 def day_checks(row: pd.Series) -> list[dict]:
-    """Показать исходные проверки платёжного дня и сверку подписок."""
-    subscription_quality = row["subscription_quality"]
-    checks = [
-        ("Платежи в источнике", "payment_rows" if "payment_rows" in row else "payment_hours", lambda v: v > 0,
-         "Есть записи о попытках списания.", "Записей о попытках списания нет."),
-        ("Покрытие суток", "payment_hours", lambda v: v == 24,
-         "Завершённые попытки есть во всех 24 часах UTC.", "Завершённые попытки есть за {value} из 24 часов UTC."),
-        ("Записи о сессиях", "has_sessions", bool,
-         "За день есть записи о сессиях.", "За день нет записей о сессиях."),
-        ("Суммы успешных платежей", "bad_amounts", lambda v: v == 0,
-         "Неположительных и пустых сумм нет.", "Некорректных сумм платежей: {value}."),
-    ]
-    items = []
-    for name, field, passed, success, failure in checks:
-        value = row.get(field)
-        available = pd.notna(value)
-        ok = available and passed(value)
-        detail = success if ok else failure.format(value=int(value)) if available else "Нет данных для проверки."
-        items.append({"name": name, "ok": bool(ok), "detail": detail})
-    reconciled = bool(pd.notna(subscription_quality) and subscription_quality == "reconciled")
-    items.append({"name": "Завершения подписок", "ok": reconciled,
-                  "detail": "Число завершений сверено по каналам." if reconciled else
-                  REASONS.get(subscription_quality, "Нет результатов сверки числа завершений.")})
-    return items
+    return checks.day_checks(row)
 
 
 def iter_reports(
@@ -192,9 +166,9 @@ def iter_reports(
             "new_alerts": alert_details(assessments, new, channels, daily=daily, day=day),
         }
         log.info("Отчёт за %s рассчитан по %d дням витрины", report_date, len(daily))
-        checks = row["quality_checks"]
+        quality_checks = row["quality_checks"]
         log.info("Качество за %s UTC: пройдено %d из %d. Новых бизнес-алёртов: %d",
-                 day, sum(check["ok"] for check in checks), len(checks), len(row["new_alerts"]))
+                 day, sum(check["ok"] for check in quality_checks), len(quality_checks), len(row["new_alerts"]))
         for section in ("day_metrics", "week_metrics", "factors"):
             if row[section]["issues"]:
                 log.warning("Отчёт за %s, %s: %s", report_date, section, row[section]["issues"])

@@ -4,6 +4,8 @@ from datetime import date, timedelta
 
 import pandas as pd
 
+from .checks import invalid_payment_totals
+
 PAYMENT_METRICS = (
     "revenue", "payments_count", "average_payment", "new_paying_clients", "failed_payment_rate",
 )
@@ -45,7 +47,7 @@ def _period_payments(period: pd.DataFrame) -> tuple[int | None, float | None, di
             reason = str(period.at[day, "payment_quality"])
         issues[day.date()] = reason
 
-    invalid = counts.lt(0) | amounts.lt(0) | (counts.eq(0) != amounts.eq(0))
+    invalid = invalid_payment_totals(counts, amounts)
     for day in period.index[complete & has_values & invalid]:
         issues[day.date()] = "invalid_payment_totals"
     if issues:

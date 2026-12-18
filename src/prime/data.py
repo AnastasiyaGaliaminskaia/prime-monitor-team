@@ -5,12 +5,10 @@ import uuid
 from pathlib import Path
 
 import pandas as pd
-import requests
 from sqlalchemy import text
 
 from .config import get_engine
 from .market_data import load_cbr_rate
-import os
 
 logger = logging.getLogger(__name__)
 
@@ -20,21 +18,190 @@ CACHE_DIR = Path("data")
 CACHE_VERSION = "global_v2"
 
 
-def _read_sql(query: str, report_date: str) -> pd.DataFrame:
-    """Выполняет параметризованный запрос за дату в часовом поясе UTC."""
-    engine = get_engine()
+def prepare_connection(conn, schema: str) -> None:
+    """Задать UTC и схему только на время текущей транзакции."""
+    conn.execute(text("SET LOCAL TIME ZONE 'UTC'"))
+    conn.execute(text("SELECT set_config('search_path', quote_ident(:schema), true)"),
+                 {"schema": schema})
 
+
+def read_sql(conn, query: str, params: dict) -> pd.DataFrame:
+    """Общий запрос с параметрами для выгрузок за день и за период."""
+    try:
+        return pd.read_sql(text(query), conn, params=params)
+    except Exception:
+        logger.exception("Ошибка SQL-загрузки агрегатов ПРАЙМ")
+        raise
+
+
+def _read_sql(query: str, report_date: str) -> pd.DataFrame:
+    """Дневные выгрузки используют таблицы prime и собственный дневной кэш."""
+    engine = get_engine()
     try:
         with engine.connect() as conn:
-            conn.execute(text("SET TIME ZONE 'UTC'"))
-            return pd.read_sql(
-                text(query),
-                conn,
-                params={"date": report_date},
-            )
-    except Exception:
-        logger.exception("Ошибка SQL-загрузки за %s", report_date)
-        raise
+            prepare_connection(conn, "prime")
+            return read_sql(conn, query, {"date": report_date})
+    finally:
+        engine.dispose()
+
+
+# Отчёт запрашивает весь период за один раз. Функция read учитывает кэш
+# агрегатов и позволяет выполнить несколько запросов в одном соединении.
+def fetch_daily_payments(read, bounds: dict) -> pd.DataFrame:
+    """Платежи, первые плательщики и признаки полноты каждого дня UTC."""
+    return read("daily_payments_v2", """
+        WITH calendar AS (
+            SELECT CAST(g.day AS date) AS day
+            FROM generate_series(
+                CAST(:start AS timestamp), CAST(:end AS timestamp) - interval '1 day', interval '1 day'
+            ) AS g(day)
+        ),
+        daily_payments AS (
+            SELECT CAST(p.paid_at AS date) AS day,
+                   count(DISTINCT extract(hour FROM p.paid_at)) AS payment_hours,
+                   count(*) FILTER (WHERE p.status = 'success') AS payments_count,
+                   coalesce(sum(p.amount) FILTER (WHERE p.status = 'success'), 0) AS total_revenue,
+                   count(*) FILTER (WHERE p.status = 'failed') AS failed_attempts,
+                   count(*) AS completed_attempts,
+                   count(*) FILTER (
+                       WHERE p.status = 'success' AND (p.amount IS NULL OR p.amount <= 0)
+                   ) AS bad_amounts
+            FROM payments p
+            WHERE p.paid_at >= :start AND p.paid_at < :end
+              AND p.status IN ('success', 'failed', 'refunded')
+            GROUP BY 1
+        ),
+        first_payers AS (
+            SELECT s.owner_client_id, min(p.paid_at) AS first_paid_at
+            FROM payments p
+            JOIN subscriptions s USING (subscription_id)
+            WHERE p.status = 'success' AND p.paid_at < :end
+              AND s.owner_client_id IS NOT NULL
+            GROUP BY s.owner_client_id
+            HAVING min(p.paid_at) >= :start
+        ),
+        new_payers AS (
+            SELECT CAST(first_paid_at AS date) AS day, count(*) AS new_paying_clients
+            FROM first_payers
+            GROUP BY 1
+        ),
+        coverage AS (
+            SELECT CAST(paid_at AS date) AS day, count(*) AS payment_rows
+            FROM payments
+            WHERE paid_at >= :start AND paid_at < :end
+            GROUP BY 1
+        ),
+        sessions AS (
+            SELECT DISTINCT CAST(started_at AS date) AS day
+            FROM service_usage
+            WHERE started_at >= :start AND started_at < :end
+        )
+        SELECT calendar.day, coalesce(coverage.payment_rows, 0) AS payment_rows,
+               coalesce(daily_payments.payment_hours, 0) AS payment_hours,
+               daily_payments.payments_count, daily_payments.total_revenue,
+               daily_payments.failed_attempts, daily_payments.completed_attempts,
+               coalesce(new_payers.new_paying_clients, 0) AS new_paying_clients,
+               daily_payments.bad_amounts,
+               sessions.day IS NOT NULL AS has_sessions
+        FROM calendar
+        LEFT JOIN coverage USING (day)
+        LEFT JOIN daily_payments USING (day)
+        LEFT JOIN sessions USING (day)
+        LEFT JOIN new_payers USING (day)
+    """, bounds)
+
+
+def fetch_subscription_movements(read, bounds: dict) -> pd.DataFrame:
+    """Остаток на начало периода, открытия и завершения подписок по дням."""
+    return read("subscription_movements", """
+        WITH relevant_subscriptions AS (
+            SELECT started_at, ended_at
+            FROM subscriptions
+            WHERE started_at < :end
+              AND (ended_at IS NULL OR ended_at >= :start)
+        ),
+        baseline AS (
+            SELECT count(*) AS active_at_start FROM relevant_subscriptions WHERE started_at < :start
+        ),
+        starts AS (
+            SELECT CAST(started_at AS date) AS day, count(*) AS starts
+            FROM relevant_subscriptions WHERE started_at >= :start AND started_at < :end GROUP BY 1
+        ),
+        endings AS (
+            SELECT CAST(ended_at AS date) AS day, count(*) AS endings
+            FROM relevant_subscriptions WHERE ended_at >= :start AND ended_at < :end GROUP BY 1
+        ),
+        source_end_days AS (
+            SELECT DISTINCT CAST(ended_at AS date) AS day
+            FROM subscriptions WHERE ended_at >= :start AND ended_at < :end
+        )
+        SELECT CAST(g.day AS date) AS day, baseline.active_at_start,
+               source_end_days.day IS NOT NULL AS source_has_endings,
+               coalesce(starts.starts, 0) AS starts, coalesce(endings.endings, 0) AS ended_subs
+        FROM generate_series(
+             CAST(:start AS timestamp), CAST(:end AS timestamp) - interval '1 day', interval '1 day'
+        ) AS g(day)
+        CROSS JOIN baseline
+        LEFT JOIN starts ON starts.day = CAST(g.day AS date)
+        LEFT JOIN endings ON endings.day = CAST(g.day AS date)
+        LEFT JOIN source_end_days ON source_end_days.day = CAST(g.day AS date)
+        ORDER BY g.day
+    """, bounds)
+
+
+def fetch_subscription_endings_by_channel(read, bounds: dict) -> pd.DataFrame:
+    """Завершения по дням с учётом подписок без известного канала."""
+    return read("subscription_endings_by_channel", """
+        SELECT CAST(s.ended_at AS date) AS day,
+               coalesce(nullif(trim(c.acquisition_channel), ''), 'без канала') AS channel,
+               count(*) AS ended_subs
+        FROM subscriptions s
+        LEFT JOIN clients c ON c.client_id = s.owner_client_id
+        WHERE s.started_at < :end
+          AND s.ended_at >= :start AND s.ended_at < :end
+        GROUP BY 1, 2 ORDER BY 1, 3 DESC, 2
+    """, bounds)
+
+
+def fetch_churn_cohorts(read, starts, ends) -> pd.DataFrame:
+    """Активные на начало каждого периода и завершившиеся из их числа."""
+    return read("churn_cohorts", """
+        WITH periods AS (
+            SELECT * FROM unnest(CAST(:starts AS date[]), CAST(:ends AS date[]))
+            AS bounds(start_day, end_day)
+        ),
+        relevant_subscriptions AS (
+            SELECT s.started_at, s.ended_at
+            FROM subscriptions s
+            WHERE s.started_at < :latest_start
+              AND (s.ended_at IS NULL OR s.ended_at >= :earliest_start)
+        )
+        SELECT p.start_day, p.end_day, count(s.started_at) AS active,
+               count(*) FILTER (WHERE s.ended_at < p.end_day) AS ended
+        FROM periods p
+        LEFT JOIN relevant_subscriptions s ON s.started_at < p.start_day
+            AND (s.ended_at IS NULL OR s.ended_at >= p.start_day)
+        GROUP BY p.start_day, p.end_day
+    """, {
+        "starts": list(starts),
+        "ends": list(ends),
+        "latest_start": max(starts),
+        "earliest_start": min(starts),
+    })
+
+
+def fetch_payment_channels(read, start: date, end: date) -> pd.DataFrame:
+    """Число успешных платежей и выручка по дням и каналам."""
+    return read("payments_by_channel", """
+        SELECT CAST(p.paid_at AS date) AS day,
+               coalesce(nullif(trim(c.acquisition_channel), ''), 'без канала') AS channel,
+               count(*) AS payments_count, sum(p.amount) AS total_revenue
+        FROM payments p
+        LEFT JOIN subscriptions s USING (subscription_id)
+        LEFT JOIN clients c ON c.client_id = s.owner_client_id
+        WHERE p.paid_at >= :start AND p.paid_at < :end AND p.status = 'success'
+        GROUP BY 1, 2
+    """, {"start": start, "end": end})
 
 
 def fetch_daily_revenue(report_date: str) -> pd.DataFrame:
@@ -77,8 +244,6 @@ def fetch_new_clients(report_date: str) -> pd.DataFrame:
     Возвращает колонку new_clients, как в прежней реализации.
     """
     df = fetch_daily_new_clients(report_date)
-    if "new_clients_count" in df.columns:
-        return df.rename(columns={"new_clients_count": "new_clients"})
     return df.rename(columns={"new_clients_count": "new_clients"})
 
 
@@ -95,7 +260,6 @@ def fetch_daily_sessions(report_date: str) -> pd.DataFrame:
     """
     logger.info("Загрузка глобальных сессий за %s", report_date)
     return _read_sql(query, report_date)
-
 
 
 def fetch_active_subscriptions(report_date: str) -> pd.DataFrame:
@@ -119,7 +283,6 @@ def fetch_active_subscriptions(report_date: str) -> pd.DataFrame:
     )
 
     return _read_sql(query, report_date)
-
 
 
 def fetch_churn(report_date: str) -> pd.DataFrame:
