@@ -1,6 +1,7 @@
 """Проверки стыка командного replay с интерфейсом и рассылкой."""
 import json
 import sqlite3
+import sys
 import unittest
 from contextlib import closing
 from datetime import date
@@ -260,6 +261,67 @@ class DeliveryTests(unittest.TestCase):
                 with closing(sqlite3.connect(path)) as conn:
                     self.assertEqual(conn.execute("SELECT last_date FROM replay_state").fetchone(), ("2026-08-23",))
                     self.assertEqual(conn.execute("SELECT COUNT(*) FROM report_payloads").fetchone(), (1,))
+
+
+class MonitorCommandTests(unittest.TestCase):
+    def test_demo_cannot_call_working_database_or_bot(self):
+        for command in (
+            ["replay", "--send"], ["sync", "--start", "2026-08-22", "--end", "2026-08-24"],
+            ["backfill", "--start", "2026-08-23", "--end", "2026-08-24"],
+            ["report", "--date", "2026-08-23", "--send"], ["notify-failure"],
+        ):
+            with (
+                self.subTest(command=command),
+                patch.object(sys, "argv", ["monitor", *command]),
+                patch.object(monitor, "env", return_value={"PRIME_SOURCE": "demo"}),
+                patch.object(monitor, "configured_bot") as client,
+                patch.object(monitor, "run_backfill") as backfill,
+                patch.object(monitor, "run_next_day") as replay_day,
+                patch.object(monitor, "configure_logging") as logging_setup,
+            ):
+                with self.assertRaises(SystemExit) as error:
+                    monitor.main()
+                self.assertEqual(error.exception.code, 2)
+                for call in (client, backfill, replay_day, logging_setup):
+                    call.assert_not_called()
+
+    def test_backfill_and_sync_agree_on_date_convention(self):
+        for command, start in (("backfill", "2026-08-31"), ("sync", "2026-08-30")):
+            with (
+                patch.object(sys, "argv", ["monitor", command, "--start", start, "--end", start]),
+                patch.object(monitor, "env", return_value={}),
+                patch.object(monitor, "configure_logging"),
+                patch.object(monitor, "run_backfill", return_value=1) as run,
+            ):
+                self.assertEqual(monitor.main(), 0)
+                self.assertEqual(run.call_args.args, (date(2026, 8, 31), date(2026, 8, 31)))
+
+    def test_doctor_requires_database_and_allows_partial_external_data(self):
+        engine = Mock()
+        engine.connect.return_value.__enter__ = Mock(return_value=Mock())
+        engine.connect.return_value.__exit__ = Mock(return_value=False)
+        with (
+            patch.object(monitor, "saved_reports", return_value=[]),
+            patch.object(monitor, "load_cbr_rate", return_value=Mock()),
+            patch.object(monitor, "load_imoex", return_value=None),
+            patch.object(monitor, "get_engine", return_value=engine),
+            patch.object(monitor, "env", return_value={}) as config,
+        ):
+            self.assertFalse(monitor.check_connections(date(2026, 8, 22)))
+            config.return_value = {"PRIME_DSN": "configured"}
+            self.assertTrue(monitor.check_connections(date(2026, 8, 22)))
+
+    def test_error_log_does_not_expose_exception_credentials(self):
+        with (
+            patch.object(sys, "argv", ["monitor", "report", "--date", "2026-08-23"]),
+            patch.object(monitor, "env", return_value={}),
+            patch.object(monitor, "configure_logging"),
+            patch.object(monitor, "build_day", side_effect=ValueError("test-password-123")),
+            self.assertLogs(monitor.LOGGER, level="ERROR") as log,
+        ):
+            self.assertEqual(monitor.main(), 1)
+        self.assertNotIn("test-password-123", " ".join(log.output))
+        self.assertIn("2026-08-23", " ".join(log.output))
 
 
 if __name__ == "__main__":

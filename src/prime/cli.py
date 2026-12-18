@@ -10,6 +10,7 @@ from .aggregate_cache import AggregateCache, CacheRefreshError
 from .config import load_replay_start
 from .replay import DEFAULT_STORE, run_backfill, run_next_day, save_day
 from .report import ReportDateError, build_day
+from .store import env
 
 log = logging.getLogger("prime")
 
@@ -24,6 +25,8 @@ def main() -> int:
     backfill.add_argument("--start", type=date.fromisoformat, required=True, help="ГГГГ-ММ-ДД")
     backfill.add_argument("--end", type=date.fromisoformat, required=True, help="ГГГГ-ММ-ДД")
     args = parser.parse_args()
+    if env().get("PRIME_SOURCE") == "demo":
+        parser.error("Для демоданных используйте prime.monitor report или prime.preview.")
 
     try:
         path = Path("logs/prime.log")

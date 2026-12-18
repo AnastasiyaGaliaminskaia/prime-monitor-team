@@ -2,7 +2,7 @@
 import argparse
 import json
 import logging
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 from .aggregate_cache import AggregateCache
@@ -13,7 +13,7 @@ from .market_data import load_cbr_rate, load_imoex
 from .messages import summary_text
 from .presentation import load_report
 from .replay import mark_delivered, pending_deliveries, run_backfill, run_next_day, save_day, saved_reports
-from .report import build_day
+from .report import ReportDateError, build_day
 from .store import DAY, env
 
 LOGGER = logging.getLogger(__name__)
@@ -95,12 +95,15 @@ def check_connections(day):
             checks.append(True)
     else:
         print("PostgreSQL: PRIME_DSN не задан")
+        checks.append(False)
 
     cbr_ok = load_cbr_rate(day) is not None
     print(f"Банк России за {day}: " + ("курс получен" if cbr_ok else "курс не получен после двух попыток"))
-    checks.append(cbr_ok)
     moex_ok = load_imoex(day + DAY) is not None
-    print(f"Мосбиржа на {day}: " + ("индекс получен" if moex_ok else "индекс недоступен"))
+    print(f"Мосбиржа на {day}: " + ("индекс получен" if moex_ok else "предупреждение: индекс недоступен"))
+    checks.append(cbr_ok or moex_ok)
+    if not cbr_ok or not moex_ok:
+        print("Внешние источники: " + ("частично доступны" if cbr_ok or moex_ok else "недоступны"))
 
     if env().get("TELEGRAM_BOT_TOKEN"):
         try:
@@ -112,7 +115,7 @@ def check_connections(day):
             print("Telegram: токен принят, Bot API доступен")
             checks.append(True)
     else:
-        print("Telegram: TELEGRAM_BOT_TOKEN не задан")
+        print("Telegram: TELEGRAM_BOT_TOKEN не задан (рассылка не настроена)")
 
     return all(checks)
 
@@ -127,26 +130,40 @@ def main():
     step = commands.add_parser("replay", help="Обработать следующую историческую дату")
     step.add_argument("--send", action="store_true", help="Отправить подписанным чатам")
     step.add_argument("--scheduled", action="store_true", help="Не продвигать replay дважды за сутки МСК")
-    sync = commands.add_parser("sync", aliases=["backfill"], help="Сохранить отчёты за дни данных включительно")
-    sync.add_argument("--start", type=date.fromisoformat, required=True)
-    sync.add_argument("--end", type=date.fromisoformat, required=True)
+    sync = commands.add_parser("sync", help="Сохранить отчёты за дни данных включительно")
+    backfill = commands.add_parser("backfill", help="Пересчитать даты отчётов включительно")
+    for command in (sync, backfill):
+        command.add_argument("--start", type=date.fromisoformat, required=True)
+        command.add_argument("--end", type=date.fromisoformat, required=True)
     doctor = commands.add_parser("doctor", help="Проверить источники и Telegram")
     doctor.add_argument("--day", type=date.fromisoformat, default=AFTER_LAST_DAY - DAY)
     commands.add_parser("notify-failure", help="Сообщить оператору о сбое автоматического отчёта")
     args = parser.parse_args()
+    demo = env().get("PRIME_SOURCE") == "demo"
+    if demo:
+        if args.command != "report" or args.send:
+            parser.error("В режиме demo доступны только просмотр и report без --send.")
+        try:
+            result = load_report(args.date, "demo")
+        except ValueError as error:
+            parser.error(str(error))
+        print(json.dumps(result, ensure_ascii=False, allow_nan=False) if args.json else summary_text(result))
+        return 0
     configure_logging()
     try:
         if args.command == "notify-failure":
             bot = configured_bot()
             chat = env().get("PRIME_ADMIN_CHAT_ID", "").strip()
             if not bot or not chat:
-                raise ValueError("Для оповещения нужны TELEGRAM_BOT_TOKEN и PRIME_ADMIN_CHAT_ID")
+                LOGGER.error("Для оповещения нужны TELEGRAM_BOT_TOKEN и PRIME_ADMIN_CHAT_ID")
+                return 1
             bot.message(int(chat), "ПРАЙМ: автоматический отчёт завершился ошибкой. Проверьте logs/monitor.log.")
             return 0
         if args.command == "doctor":
             return 0 if check_connections(args.day) else 1
         if args.command in {"sync", "backfill"}:
-            count = run_backfill(args.start + DAY, args.end + DAY, cache=AggregateCache())
+            offset = DAY if args.command == "sync" else timedelta(0)
+            count = run_backfill(args.start + offset, args.end + offset, cache=AggregateCache())
             LOGGER.info("Сохранено отчётов: %d", count)
             return 0
         bot = configured_bot() if args.send else None
@@ -160,24 +177,19 @@ def main():
             if result:
                 print(summary_text(result))
             return 0
-        if env().get("PRIME_SOURCE") == "demo":
-            if args.send:
-                parser.error("Рассылка демоданных отключена")
-            result = load_report(args.date, "demo")
-            text = summary_text(result)
-        else:
-            text = save_day(build_day(args.date, cache=AggregateCache()))
-            result = load_report(args.date, "database")
+        text = save_day(build_day(args.date, cache=AggregateCache()))
+        result = load_report(args.date, "database")
         if bot:
             publish(bot, result)
         print(json.dumps(result, ensure_ascii=False, allow_nan=False) if args.json else text)
         return 0
-    except ValueError as error:
+    except ReportDateError as error:
         LOGGER.error("%s", error)
         return 1
     except Exception as error:
-        LOGGER.error("Ошибка %s (%s). Состояние отправки проверьте в журнале.",
-                     args.command, type(error).__name__)
+        LOGGER.error("Ошибка %s за %s (%s). Подробности выполнения проверьте в журнале.",
+                     args.command, getattr(args, "date", getattr(args, "start", getattr(args, "day", "replay"))),
+                     type(error).__name__)
         return 1
 
 
