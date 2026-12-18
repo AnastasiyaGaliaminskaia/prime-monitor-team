@@ -15,10 +15,13 @@ AFTER_LAST_DAY = date(2026, 8, 31)
 
 def _payment_quality(daily: pd.DataFrame) -> pd.Series:
     status = pd.Series("ok", index=daily.index, dtype="str")
-    status.loc[~daily["bad_amounts"].eq(0)] = "invalid_amount"
-    covered = daily["payment_hours"].eq(24) & daily["has_sessions"].eq(True)
-    status.loc[~covered.fillna(False)] = "incomplete_coverage"
-    status.loc[daily["payment_hours"].isna() | daily["payment_hours"].eq(0)] = "no_payments_in_source"
+    status.loc[~daily["bad_amounts"].eq(0).fillna(False)] = "invalid_amount"
+    status.loc[~daily["has_sessions"].eq(True).fillna(False)] = "no_sessions_in_source"
+    hours = daily["payment_hours"].fillna(0)
+    status.loc[hours.ne(24)] = "incomplete_coverage"
+    status.loc[hours.eq(0)] = "no_payments_in_source"
+    if "payment_rows" in daily:
+        status.loc[hours.eq(0) & daily["payment_rows"].gt(0)] = "no_completed_payment_attempts"
     return status
 
 
@@ -38,8 +41,11 @@ def _read_aggregates(
                     engine = get_engine()
                     stack.callback(engine.dispose)
                     conn = stack.enter_context(engine.connect())
-                    conn.execute(text("SET TIME ZONE 'UTC'"))
-                return pd.read_sql(text(sql.replace("prime.", f'"{schema}".')), conn, params=params)
+                    conn.execute(text("SET LOCAL TIME ZONE 'UTC'"))
+                    # Схема задаётся параметром только на время транзакции.
+                    conn.execute(text("SELECT set_config('search_path', quote_ident(:schema), true)"),
+                                 {"schema": schema})
+                return pd.read_sql(text(sql), conn, params=params)
 
             cache_name = name if schema == "prime" else f"{name}-{schema}"
             return fetch() if cache is None else cache.read(cache_name, params, fetch)
@@ -55,9 +61,16 @@ def load_daily(
         raise ValueError("Интервал должен лежать внутри истории ПРАЙМ")
     bounds = {"start": start, "end": end}
     with _read_aggregates(cache) as read:
-        payments = read("daily_payments", """
-            WITH daily_payments AS (
+        payments = read("daily_payments_v2", """
+            WITH calendar AS (
+                SELECT CAST(g.day AS date) AS day
+                FROM generate_series(
+                    CAST(:start AS timestamp), CAST(:end AS timestamp) - interval '1 day', interval '1 day'
+                ) AS g(day)
+            ),
+            daily_payments AS (
                 SELECT CAST(p.paid_at AS date) AS day,
+                       count(DISTINCT extract(hour FROM p.paid_at)) AS payment_hours,
                        count(*) FILTER (WHERE p.status = 'success') AS payments_count,
                        coalesce(sum(p.amount) FILTER (WHERE p.status = 'success'), 0) AS total_revenue,
                        count(*) FILTER (WHERE p.status = 'failed') AS failed_attempts,
@@ -65,15 +78,15 @@ def load_daily(
                        count(*) FILTER (
                            WHERE p.status = 'success' AND (p.amount IS NULL OR p.amount <= 0)
                        ) AS bad_amounts
-                FROM prime.payments p
+                FROM payments p
                 WHERE p.paid_at >= :start AND p.paid_at < :end
                   AND p.status IN ('success', 'failed', 'refunded')
                 GROUP BY 1
             ),
             first_payers AS (
                 SELECT s.owner_client_id, min(p.paid_at) AS first_paid_at
-                FROM prime.payments p
-                JOIN prime.subscriptions s USING (subscription_id)
+                FROM payments p
+                JOIN subscriptions s USING (subscription_id)
                 WHERE p.status = 'success' AND p.paid_at < :end
                   AND s.owner_client_id IS NOT NULL
                 GROUP BY s.owner_client_id
@@ -85,22 +98,25 @@ def load_daily(
                 GROUP BY 1
             ),
             coverage AS (
-                SELECT CAST(paid_at AS date) AS day,
-                       count(DISTINCT extract(hour FROM paid_at)) AS payment_hours
-                FROM prime.payments
+                SELECT CAST(paid_at AS date) AS day, count(*) AS payment_rows
+                FROM payments
                 WHERE paid_at >= :start AND paid_at < :end
                 GROUP BY 1
             ),
             sessions AS (
                 SELECT DISTINCT CAST(started_at AS date) AS day
-                FROM prime.service_usage
+                FROM service_usage
                 WHERE started_at >= :start AND started_at < :end
             )
-            SELECT coverage.*, daily_payments.payments_count, daily_payments.total_revenue,
+            SELECT calendar.day, coalesce(coverage.payment_rows, 0) AS payment_rows,
+                   coalesce(daily_payments.payment_hours, 0) AS payment_hours,
+                   daily_payments.payments_count, daily_payments.total_revenue,
                    daily_payments.failed_attempts, daily_payments.completed_attempts,
-                   new_payers.new_paying_clients, coalesce(daily_payments.bad_amounts, 0) AS bad_amounts,
+                   coalesce(new_payers.new_paying_clients, 0) AS new_paying_clients,
+                   daily_payments.bad_amounts,
                    sessions.day IS NOT NULL AS has_sessions
-            FROM coverage
+            FROM calendar
+            LEFT JOIN coverage USING (day)
             LEFT JOIN daily_payments USING (day)
             LEFT JOIN sessions USING (day)
             LEFT JOIN new_payers USING (day)
@@ -111,7 +127,7 @@ def load_daily(
             movements = read("subscription_movements", """
                 WITH relevant_subscriptions AS (
                     SELECT started_at, ended_at
-                    FROM prime.subscriptions
+                    FROM subscriptions
                     WHERE started_at < :end
                       AND (ended_at IS NULL OR ended_at >= :start)
                 ),
@@ -128,7 +144,7 @@ def load_daily(
                 ),
                 source_end_days AS (
                     SELECT DISTINCT CAST(ended_at AS date) AS day
-                    FROM prime.subscriptions WHERE ended_at >= :start AND ended_at < :end
+                    FROM subscriptions WHERE ended_at >= :start AND ended_at < :end
                 )
                 SELECT CAST(g.day AS date) AS day, baseline.active_at_start,
                        source_end_days.day IS NOT NULL AS source_has_endings,
@@ -146,8 +162,8 @@ def load_daily(
                 SELECT CAST(s.ended_at AS date) AS day,
                        coalesce(nullif(trim(c.acquisition_channel), ''), 'без канала') AS channel,
                        count(*) AS ended_subs
-                FROM prime.subscriptions s
-                LEFT JOIN prime.clients c ON c.client_id = s.owner_client_id
+                FROM subscriptions s
+                LEFT JOIN clients c ON c.client_id = s.owner_client_id
                 WHERE s.started_at < :end
                   AND s.ended_at >= :start AND s.ended_at < :end
                 GROUP BY 1, 2 ORDER BY 1, 3 DESC, 2
@@ -159,7 +175,7 @@ def load_daily(
     daily["payment_quality"] = _payment_quality(daily)
     daily["payments_complete"] = daily["payment_quality"].eq("ok")
     columns = ["payments_count", "total_revenue", "failed_attempts", "completed_attempts", "new_paying_clients"]
-    daily[columns] = daily[columns].fillna(0).where(daily["payments_complete"], axis=0)
+    daily[columns] = daily[columns].where(daily["payments_complete"], axis=0)
     daily["revenue"] = daily["total_revenue"]
     daily["average_payment"] = daily["total_revenue"].div(daily["payments_count"].where(daily["payments_count"].gt(0)))
 
@@ -199,7 +215,7 @@ def load_churn_cohorts(
             ),
             relevant_subscriptions AS (
                 SELECT s.started_at, s.ended_at
-                FROM prime.subscriptions s
+                FROM subscriptions s
                 WHERE s.started_at < :latest_start
                   AND (s.ended_at IS NULL OR s.ended_at >= :earliest_start)
             )
@@ -231,9 +247,9 @@ def load_payment_channels(
             SELECT CAST(p.paid_at AS date) AS day,
                    coalesce(nullif(trim(c.acquisition_channel), ''), 'без канала') AS channel,
                    count(*) AS payments_count, sum(p.amount) AS total_revenue
-            FROM prime.payments p
-            LEFT JOIN prime.subscriptions s USING (subscription_id)
-            LEFT JOIN prime.clients c ON c.client_id = s.owner_client_id
+            FROM payments p
+            LEFT JOIN subscriptions s USING (subscription_id)
+            LEFT JOIN clients c ON c.client_id = s.owner_client_id
             WHERE p.paid_at >= :start AND p.paid_at < :end AND p.status = 'success'
             GROUP BY 1, 2
         """, {"start": start, "end": end})

@@ -25,10 +25,15 @@ def observations(daily, metric, min_attempts=1000):
     elif metric == "failed_payment_rate":
         n = daily.completed_attempts
         ok = daily.payments_complete & n.ge(min_attempts) & daily.failed_attempts.between(0, n)
+        if "payments_count" in daily:
+            ok &= daily.payments_count.between(0, n - daily.failed_attempts)
         values = 100 * daily.failed_attempts / n.where(ok & n.gt(0))
         direction = "up"
     elif metric == "new_paying_clients":
-        values = daily[metric].where(daily.payments_complete)
+        ok = daily.payments_complete & daily[metric].ge(0)
+        if "payments_count" in daily:
+            ok &= daily[metric].le(daily.payments_count)
+        values = daily[metric].where(ok)
         direction = "down"
     else:
         raise ValueError(metric)
@@ -47,22 +52,28 @@ def evaluate(values, center, mad, sign, change, coefficient, *, absolute=False):
     minimum = change if absolute else center.abs() * change
     threshold = (mad * coefficient).clip(lower=minimum)
     checked = values.notna() & center.notna()
-    alarm = ((values - center) * sign > threshold) & checked
+    # Как в дневном отчёте, исключаем ошибку float при точном равенстве порогу.
+    deviation = (values - center) * sign
+    alarm = (deviation - threshold).round(9).gt(0) & checked
     # Пропуск сохраняет состояние. Закрывает только подтверждённая норма.
-    opened = alarm.where(checked).ffill().eq(True)
+    opened = alarm.where(checked).ffill().eq(True).fillna(False)
     new = alarm & ~opened.shift(fill_value=False)
     return pd.DataFrame(dict(actual=values, median=center, limit=center + sign * threshold,
                              checked=checked, alarm=alarm, new=new, opened=opened))
 
 
-def summarize(trace, metric):
+def summarize(trace, metric, mask=None):
     """Длительность в календарных днях внутри окна, включая незакрытый хвост."""
+    # Только для ретроспективной оценки учитываем соседние дни за границей окна.
+    normal = trace.checked & ~trace.alarm
+    isolated = trace.alarm & normal.shift(fill_value=False) & normal.shift(-1, fill_value=False)
+    if mask is not None:
+        trace = trace[mask]
+        isolated = isolated[mask]
     checked = int(trace.checked.sum())
     alarms = int(trace.alarm.sum())
     lengths = trace.opened.groupby(trace.new.cumsum()).sum()
     lengths = lengths[lengths > 0]
-    normal = trace.checked & ~trace.alarm
-    isolated = trace.alarm & normal.shift(fill_value=False) & normal.shift(-1, fill_value=False)
     known = trace.index.isin(pd.to_datetime(EVENTS.get(metric, [])))
     potential = int((isolated & ~known).sum())
     return dict(checked=checked, alarms=alarms, incidents=int(trace.new.sum()),
@@ -84,7 +95,7 @@ def backtest(daily, grid=None, split="2026-01-01", min_attempts=1000):
                 trace = evaluate(values, center, mad, sign, change, coefficient,
                                  absolute=metric == "failed_payment_rate")
                 before = trace.index < pd.Timestamp(split)
-                for period, window in (("all", trace), ("train", trace[before]), ("test", trace[~before])):
+                for period, mask in (("all", None), ("train", before), ("test", ~before)):
                     rows.append(dict(metric=metric, weeks=weeks, coefficient=coefficient,
-                                     change=change, period=period, **summarize(window, metric)))
+                                     change=change, period=period, **summarize(trace, metric, mask)))
     return pd.DataFrame(rows)

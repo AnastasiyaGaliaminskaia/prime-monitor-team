@@ -74,3 +74,26 @@ class MetricsTests(unittest.TestCase):
         self.assertIsNone(result["churn_rate"])
         self.assertIsNone(result["failed_payment_rate"])
         self.assertEqual(result["revenue"], 700)
+
+    def test_invalid_counts_do_not_hide_in_period_totals(self):
+        self.daily.loc[self.daily.index[0], "new_paying_clients"] = 2
+        self.daily.loc[self.daily.index[1], "active_subs_eod"] = -1
+        result = self.metrics((10, 4))
+        for key in ("new_paying_clients", "active_subscriptions", "churn_rate"):
+            self.assertIsNone(result[key])
+            self.assertIn(key, result["issues"])
+        self.assertEqual(result["revenue"], 700)
+
+    def test_paid_amount_requires_successful_payment(self):
+        for count, amount in [(0, 100), (1, 0), (-1, 100), (1, -100)]:
+            with self.subTest(count=count, amount=amount):
+                self.daily.loc[self.daily.index[0], ["payments_count", "total_revenue"]] = [count, amount]
+                result = self.metrics()
+                self.assertIsNone(result["revenue"])
+                self.assertEqual(result["issues"]["revenue"], {date(2026, 1, 1): "invalid_payment_totals"})
+
+    def test_missing_amount_check_is_not_success(self):
+        self.daily["payment_hours"] = 24
+        self.daily["has_sessions"] = True
+        self.daily["bad_amounts"] = pd.array([0, pd.NA, 1], dtype="Int64")
+        self.assertEqual(_payment_quality(self.daily).tolist(), ["ok", "invalid_amount", "invalid_amount"])

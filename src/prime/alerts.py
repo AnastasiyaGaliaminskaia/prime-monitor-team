@@ -41,7 +41,8 @@ def detect_anomalies(daily: pd.DataFrame, day: date, thresholds: dict[str, float
         threshold = max(abs(expected) * minimum_change, 4 * mad)
         deviation = observed - expected if direction == "up" else expected - observed
         result[metric] = {
-            "status": "anomaly" if deviation > threshold else "normal",
+            # Погрешность float при точном равенстве порогу не должна открывать инцидент.
+            "status": "anomaly" if round(deviation - threshold, 9) > 0 else "normal",
             "observed": float(observed),
             "expected": float(expected),
             "threshold": float(threshold),
@@ -71,6 +72,9 @@ def _leading_channel(daily: pd.DataFrame, channels: pd.DataFrame, day: date) -> 
     valid = window["subscription_quality"].eq("reconciled") & window["ended_subscriptions"].notna()
     totals = window.loc[valid, "ended_subscriptions"]
     rows = channels.loc[channels["day"].isin(totals.index)]
+    invalid = (rows.duplicated(["day", "channel"], keep=False)
+               | rows["channel"].isna() | rows["ended_subs"].isna() | rows["ended_subs"].lt(0))
+    rows = rows.loc[~rows["day"].isin(rows.loc[invalid, "day"])]
     if rows.empty or current not in totals.index:
         return {}
 

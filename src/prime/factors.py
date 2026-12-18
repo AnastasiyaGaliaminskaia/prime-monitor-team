@@ -106,11 +106,17 @@ def channel_revenue_factors(channel_daily: pd.DataFrame, total: dict) -> dict:
         (previous, total["previous_payment_count"], r0),
         (current, total["current_payment_count"], r1),
     ):
+        # Ошибки двух каналов могут компенсировать друг друга в сумме за неделю.
+        payments = window["payments_count"]
+        amounts = window["total_revenue"]
         if (
             window.duplicated(["day", "channel"]).any()
             or window[["channel", *measures]].isna().any().any()
-            or window["payments_count"].sum() != count
-            or not isclose(window["total_revenue"].sum(), revenue, rel_tol=0, abs_tol=0.01)
+            or payments.lt(0).any() or payments.mod(1).ne(0).any()
+            or amounts.lt(0).any()
+            or (payments.eq(0) != amounts.eq(0)).any()
+            or payments.sum() != count
+            or not isclose(amounts.sum(), revenue, rel_tol=0, abs_tol=0.01)
         ):
             return {"reason": "channel_totals_mismatch", "channels": [], "leading": None}
 

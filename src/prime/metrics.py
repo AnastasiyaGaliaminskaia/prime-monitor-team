@@ -33,6 +33,11 @@ def payment_totals(
         )
         for day in period.index[~(complete & has_values)]
     }
+    counts = period["payments_count"]
+    amounts = period["total_revenue"]
+    invalid = counts.lt(0) | amounts.lt(0) | (counts.eq(0) != amounts.eq(0))
+    for day in period.index[complete & has_values & invalid]:
+        issues[day.date()] = "invalid_payment_totals"
     if issues:
         return None, None, issues
     return int(period["payments_count"].sum()), float(period["total_revenue"].sum()), issues
@@ -77,6 +82,8 @@ def period_metrics(
         issues["average_payment"] = {"period": "no_successful_payments"}
     if not subscription_issues and pd.isna(last_active):
         issues["active_subscriptions"] = {period.index[-1].date(): "missing_active_snapshot"}
+    elif not subscription_issues and last_active < 0:
+        issues["active_subscriptions"] = {period.index[-1].date(): "invalid_active_snapshot"}
 
     new_subscriptions = churn_rate = None
     if not subscription_issues:
@@ -89,7 +96,7 @@ def period_metrics(
             issues["churn_rate"] = {"period": "missing_churn_cohort"}
         else:
             active_at_start, ended_from_cohort = churn_cohort
-            if not 0 <= ended_from_cohort <= active_at_start:
+            if not 0 <= ended_from_cohort <= active_at_start or ended_from_cohort > ended.sum():
                 issues["churn_rate"] = {"period": "invalid_churn_cohort"}
             elif active_at_start == 0:
                 issues["churn_rate"] = {"period": "no_active_subscriptions_at_start"}
@@ -99,10 +106,12 @@ def period_metrics(
     new_paying_clients = failed_payment_rate = None
     if not payment_issues:
         new_payers = period.get("new_paying_clients")
-        if new_payers is not None and new_payers.notna().all():
-            new_paying_clients = int(new_payers.sum())
-        else:
+        if new_payers is None or new_payers.isna().any():
             issues["new_paying_clients"] = {"period": "missing_first_payment_counts"}
+        elif (new_payers.lt(0) | new_payers.gt(period["payments_count"])).any():
+            issues["new_paying_clients"] = {"period": "invalid_first_payment_counts"}
+        else:
+            new_paying_clients = int(new_payers.sum())
 
         attempts = period.reindex(columns=["failed_attempts", "completed_attempts"])
         if attempts.isna().any().any():

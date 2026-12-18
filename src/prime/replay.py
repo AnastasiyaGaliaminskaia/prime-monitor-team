@@ -127,7 +127,11 @@ def run_next_day(
             validate_report_range(day, day)
         if day > AFTER_LAST_DAY:
             return None
-        incidents = set(json.loads(state[1])) if state else None
+        saved_incidents = json.loads(state[1]) if state else None
+        incidents = set(saved_incidents) if saved_incidents is not None else None
+        if state and incidents is None and cache is not None:
+            # После исправления более ранних данных заново проверяем историю и пороги.
+            cache = AggregateCache(cache.directory, refresh=True)
         row, open_incidents = next(iter_reports(day, day, open_incidents=incidents, cache=cache))
         report = format_report(row)
         with conn:
@@ -158,8 +162,14 @@ def run_backfill(
         cache = AggregateCache(cache.directory, refresh=True)
     saved = 0
     with closing(_open_store(path)) as conn:
-        for row, _ in iter_reports(start, end, cache=cache):
+        for row, incidents in iter_reports(start, end, cache=cache):
             with conn:
                 _save_report(conn, row["report_date"], format_report(row), row)
+                state = _state(conn)
+                if state and row["report_date"] <= date.fromisoformat(state[0]):
+                    # Если пересчёт не дошёл до позиции replay, старые оценки могли
+                    # измениться. JSON null означает, что нужна повторная проверка.
+                    current = sorted(incidents) if row["report_date"].isoformat() == state[0] else None
+                    conn.execute("UPDATE replay_state SET incidents=? WHERE id=1", (json.dumps(current),))
             saved += 1
     return saved

@@ -22,7 +22,8 @@ class ReferenceTests(unittest.TestCase):
         self.addCleanup(self.conn.close)
         self.conn.execute(text("SET TRANSACTION READ ONLY"))
         self.conn.execute(text("SET TIME ZONE 'UTC'"))
-        self.conn.execute(text(f'SET LOCAL search_path TO "{load_schema()}"'))
+        self.conn.execute(text("SELECT set_config('search_path', quote_ident(:schema), true)"),
+                          {"schema": load_schema()})
 
     def test_control_day_and_week(self):
         end = date(2026, 8, 24)
@@ -98,13 +99,21 @@ class ReferenceTests(unittest.TestCase):
                     (4, '2026-02-01 06:00Z', 'success', 300),
                     (4, '2026-02-01 07:00Z', 'refunded', 400),
                     (5, '2026-02-02', 'success', 500)
-            ), service_usage(started_at) AS (VALUES (TIMESTAMPTZ '2026-02-01'))
+                UNION ALL
+                SELECT 5, h, 'pending', 500 FROM generate_series(
+                    TIMESTAMPTZ '2026-02-04', TIMESTAMPTZ '2026-02-04 23:00Z', interval '1 hour') h
+                UNION ALL
+                SELECT 5, h, 'failed', 0 FROM generate_series(
+                    TIMESTAMPTZ '2026-02-05', TIMESTAMPTZ '2026-02-05 23:00Z', interval '1 hour') h
+            ), service_usage(started_at) AS (
+                SELECT generate_series(TIMESTAMPTZ '2026-02-01', TIMESTAMPTZ '2026-02-05', interval '1 day')
+            )
         """
 
         @contextmanager
         def reader(cache):
             def read(name, sql, params):
-                query = sources + " SELECT * FROM (" + sql.replace("prime.", "") + ") q"
+                query = sources + " SELECT * FROM (" + sql + ") q"
                 return pd.read_sql(text(query), self.conn, params=params)
             yield read
 
@@ -113,6 +122,12 @@ class ReferenceTests(unittest.TestCase):
             daily, endings = load_daily(*period, subscriptions=True)
             channels = load_payment_channels(*period)
             cohort = load_churn_cohorts([period])[period]
+            extra, _ = load_daily(date(2026, 2, 3), date(2026, 2, 6))
+        self.assertTrue(extra.has_sessions.all())
+        self.assertEqual(extra.payment_quality.tolist(), ["no_payments_in_source", "no_completed_payment_attempts", "ok"])
+        self.assertTrue(extra.revenue.iloc[:2].isna().all())
+        self.assertEqual(extra.revenue.iloc[2], 0)
+        self.assertEqual(extra.failed_attempts.iloc[2], 24)
         self.assertEqual(cohort, (2, 1))
         self.assertEqual(period_metrics(daily, *period, churn_cohort=cohort), {
             "revenue": 600, "payments_count": 3, "average_payment": 200,

@@ -3,7 +3,7 @@ from datetime import date
 
 import pandas as pd
 
-from prime.factors import three_factor_revenue, weekly_revenue_factors
+from prime.factors import channel_revenue_factors, three_factor_revenue, weekly_revenue_factors
 
 
 class ThreeFactorTests(unittest.TestCase):
@@ -41,3 +41,33 @@ class ThreeFactorTests(unittest.TestCase):
                 self.assertIsNone(result["base_effect"])
         result = three_factor_revenue(self.daily.drop(self.daily.index[8]), self.end)
         self.assertIn("current_week", result["issues"])
+
+    def test_channel_with_no_payments_in_first_week(self):
+        total = weekly_revenue_factors(self.daily, self.end)
+        channels = pd.DataFrame({
+            "day": pd.to_datetime(["2026-01-01", "2026-01-08", "2026-01-08"]),
+            "channel": ["organic", "organic", "crm"],
+            "payments_count": [7, 7, 21],
+            "total_revenue": [700, 840, 2520],
+        })
+        result = channel_revenue_factors(channels, total)
+        self.assertIsNone(result["reason"])
+        self.assertEqual(result["leading"]["channel"], "crm")
+        self.assertEqual(result["leading"]["delta"], 2520)
+        self.assertIsNone(result["leading"]["payment_count_effect"])
+        self.assertIsNone(result["leading"]["average_payment_effect"])
+        self.assertEqual(sum(row["delta"] for row in result["channels"]), 2660)
+
+    def test_invalid_channels_with_matching_weekly_totals(self):
+        total = weekly_revenue_factors(self.daily, self.end)
+        for count, revenue in [(-1, 100), (1.5, 100), (1, -100), (0, 100), (1, 0)]:
+            with self.subTest(count=count, revenue=revenue):
+                channels = pd.DataFrame({
+                    "day": pd.to_datetime(["2026-01-01", "2026-01-01", "2026-01-08"]),
+                    "channel": ["organic", "crm", "organic"],
+                    "payments_count": [count, 7 - count, 28],
+                    "total_revenue": [revenue, 700 - revenue, 3360],
+                })
+                result = channel_revenue_factors(channels, total)
+                self.assertEqual(result["reason"], "channel_totals_mismatch")
+                self.assertIsNone(result["leading"])

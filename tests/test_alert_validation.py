@@ -45,6 +45,52 @@ class ValidationTests(unittest.TestCase):
         pd.testing.assert_series_equal(counts.loc["all"], counts.loc["train"] + counts.loc["test"],
                                        check_names=False)
 
+    def test_first_checked_day_can_open_incident(self):
+        for dtype in ("Int64", "Float64"):
+            with self.subTest(dtype=dtype):
+                values = self.daily.revenue.iloc[:30].astype(dtype)
+                values.iloc[28] = 50
+                trace = evaluate(values, *baseline(values, 8), -1, .20, 4)
+                self.assertFalse(trace.opened.iloc[:28].isna().any())
+                self.assertTrue(trace.new.iloc[28])
+                self.assertEqual(summarize(trace, "revenue")["incidents"], 1)
+
+    def test_exact_fifteen_percent_is_not_an_alarm(self):
+        values = pd.Series(100.20, index=self.daily.index)
+        values.iloc[28:30] = [115.23, 115.24]
+        trace = evaluate(values, *baseline(values, 8), 1, .15, 4)
+        self.assertFalse(trace.alarm.iloc[28])
+        self.assertTrue(trace.new.iloc[29])
+
+    def test_isolated_signal_at_period_boundary(self):
+        daily = self.daily.iloc[:35].copy()
+        daily.loc[daily.index[30], "revenue"] = 50
+        for split in (daily.index[30], daily.index[31]):
+            with self.subTest(split=split):
+                stats = backtest(daily, {"revenue": (.20,)}, split=split)
+                counts = stats.query("weeks == 8 and coefficient == 4").set_index("period")
+                self.assertEqual(counts.loc["all", "isolated"], 1)
+                self.assertEqual(counts.loc["train", "isolated"] + counts.loc["test", "isolated"], 1)
+                period = "test" if split == daily.index[30] else "train"
+                self.assertEqual(counts.loc[period, "isolated"], 1)
+
+    def test_failed_attempts_must_fit_total_with_successes(self):
+        self.daily["completed_attempts"] = 2000
+        self.daily["failed_attempts"] = 60
+        self.daily["payments_count"] = 1940
+        self.daily.loc[self.daily.index[42], "payments_count"] = 1990
+        values, _ = observations(self.daily, "failed_payment_rate")
+        self.assertEqual(values.iloc[41], 3.0)
+        self.assertTrue(pd.isna(values.iloc[42]))
+
+    def test_new_payers_cannot_exceed_successful_payments(self):
+        self.daily["payments_count"] = 20
+        self.daily["new_paying_clients"] = 20
+        self.daily.loc[self.daily.index[40:43], "new_paying_clients"] = [0, -1, 21]
+        values, _ = observations(self.daily, "new_paying_clients")
+        self.assertEqual(values.iloc[39:41].tolist(), [20, 0])
+        self.assertTrue(values.iloc[41:43].isna().all())
+
     def test_candidate_rules_require_quality_and_close_after_normal(self):
         self.daily["completed_attempts"] = 2000
         self.daily["failed_attempts"] = 60

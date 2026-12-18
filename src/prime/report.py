@@ -26,15 +26,20 @@ METRICS = {
 }
 REASONS = {
     "no_payments_in_source": "в источнике нет платежей",
+    "no_sessions_in_source": "в источнике нет сессий за сутки",
     "incomplete_coverage": "неполное покрытие платёжного дня",
     "invalid_amount": "некорректная сумма платежа",
+    "invalid_payment_totals": "сумма и число успешных платежей не согласуются",
     "no_endings_in_source": "в источнике нет завершений подписок",
     "reconciliation_failed": "число завершений не сходится с разбивкой по каналам",
     "missing_daily_payment_data": "нет дневных данных о платежах",
     "missing_daily_subscription_data": "нет дневных данных о подписках",
     "missing_active_snapshot": "нет снимка активных подписок",
+    "invalid_active_snapshot": "отрицательное число активных подписок",
+    "missing_subscription_starts": "нет данных о начале подписок",
     "no_successful_payments": "нет успешных платежей",
     "missing_first_payment_counts": "нет данных о первых успешных платежах",
+    "invalid_first_payment_counts": "число новых плательщиков не согласуется с числом платежей",
     "missing_payment_attempt_counts": "нет данных о попытках списания",
     "invalid_payment_attempt_counts": "число попыток не согласуется с результатами списаний",
     "no_completed_payment_attempts": "нет завершённых попыток списания",
@@ -94,24 +99,22 @@ def _incidents_before(
 
 def day_checks(row: pd.Series) -> list[dict]:
     """Показать исходные проверки платёжного дня и сверку подписок."""
-    payment_quality = row["payment_quality"]
     subscription_quality = row["subscription_quality"]
     checks = [
-        ("Платежи в источнике", "payment_hours", lambda v: v > 0,
-         "Есть данные об оплате.", "Данные об оплате отсутствуют."),
+        ("Платежи в источнике", "payment_rows" if "payment_rows" in row else "payment_hours", lambda v: v > 0,
+         "Есть записи о попытках списания.", "Записей о попытках списания нет."),
         ("Покрытие суток", "payment_hours", lambda v: v == 24,
-         "Платежи есть во всех 24 часах UTC.", "Данные о платежах есть за {value} из 24 часов UTC."),
+         "Завершённые попытки есть во всех 24 часах UTC.", "Завершённые попытки есть за {value} из 24 часов UTC."),
         ("Записи о сессиях", "has_sessions", bool,
          "За день есть записи о сессиях.", "За день нет записей о сессиях."),
         ("Суммы успешных платежей", "bad_amounts", lambda v: v == 0,
          "Неположительных и пустых сумм нет.", "Некорректных сумм платежей: {value}."),
     ]
-    clean = pd.notna(payment_quality) and payment_quality == "ok"
     items = []
     for name, field, passed, success, failure in checks:
         value = row.get(field)
         available = pd.notna(value)
-        ok = passed(value) if available else clean
+        ok = available and passed(value)
         detail = success if ok else failure.format(value=int(value)) if available else "Нет данных для проверки."
         items.append({"name": name, "ok": bool(ok), "detail": detail})
     reconciled = bool(pd.notna(subscription_quality) and subscription_quality == "reconciled")
@@ -186,7 +189,7 @@ def iter_reports(
             if row[section]["issues"]:
                 log.warning("Отчёт за %s, %s: %s", report_date, section, row[section]["issues"])
         if by_channel["reason"] == "channel_totals_mismatch":
-            log.warning("Отчёт за %s: итоги по каналам не сходятся с выручкой", report_date)
+            log.warning("Отчёт за %s: некорректные данные каналов или расхождение с общим итогом", report_date)
         yield row, incidents
 
 
@@ -259,7 +262,7 @@ def format_report(row: dict) -> str:
         if reason == "incomplete_windows":
             lines.append("  Недоступно: есть неполное окно.")
         elif reason == "channel_totals_mismatch":
-            lines.append("  Недоступно: итоги по каналам не сходятся с общей выручкой.")
+            lines.append("  Недоступно: некорректные данные каналов или расхождение с общим итогом.")
         else:
             for channel in channel_factors["channels"]:
                 lines.append(f"  {channel['channel']}: {_value(channel['delta'], 'money')}")
@@ -286,6 +289,14 @@ def format_report(row: dict) -> str:
         lines.append(f"  {name}: {_value(observed, kind)}, обычное значение {expected}")
         if "channel" in alert:
             lines.append(f"    Ведущий канал: {alert['channel']} ({alert['channel_count']} завершений)")
+
+    notified = {alert["metric"] for alert in row.get("new_alerts", [])}
+    for metric, assessment in row.get("alert_assessments", {}).items():
+        if assessment["status"] == "anomaly" and metric not in notified:
+            name, kind = ("Завершения подписок", "count") if metric == "ended_subscriptions" else METRICS[metric]
+            observed = int(assessment["observed"]) if kind == "count" else assessment["observed"]
+            lines.append(f"  Аномалия продолжается · {name}: {_value(observed, kind)}, "
+                         f"обычное значение {_value(assessment['expected'], kind)}")
 
     lines.extend(["", "Рыночный контекст"])
     rate = row.get("cbr_rate")

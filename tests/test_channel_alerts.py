@@ -59,3 +59,12 @@ class ChannelAlertTests(unittest.TestCase):
     def test_tied_excess_is_deterministic(self):
         self.counts.loc[self.day, "organic"] = 1850
         self.assertEqual(self.event()["channel"], "organic")
+
+    def test_duplicate_channel_does_not_cancel_the_alert(self):
+        daily = pd.DataFrame({"subscription_quality": "reconciled", "ended_subscriptions": 100}, index=self.days)
+        rows = pd.DataFrame({"day": self.days, "channel": "organic", "ended_subs": 100})
+        rows.loc[8, "ended_subs"] = 50
+        rows.loc[9] = rows.loc[8]
+        key = "ended_subscriptions"
+        result = alert_details({key: {"status": "anomaly"}}, [key], rows, daily=daily, day=self.day.date())
+        self.assertEqual(result, [{"metric": key, "status": "anomaly"}])
