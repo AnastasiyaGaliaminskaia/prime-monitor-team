@@ -161,6 +161,51 @@ class DeliveryTests(unittest.TestCase):
         self.assertIn("reply_markup", summary.kwargs)
         self.assertIn("Рост числа завершённых подписок", alert.args[1])
 
+    def test_unavailable_chat_does_not_block_other_subscribers(self):
+        client = Mock(bot_id="test-bot")
+        report = load_data_day("2026-08-22", mode="demo")
+        with TemporaryDirectory() as folder, patch.object(store, "env", return_value={
+            "PRIME_MONITOR_DB": str(Path(folder) / "telegram.sqlite3")
+        }):
+            for chat in (8, 9):
+                bot.handle(client, {"message": {"chat": {"type": "private", "id": chat}, "text": "/subscribe"}})
+            client.message.reset_mock()
+            def send(chat, *args, **kwargs):
+                if chat == 8:
+                    raise bot.TelegramError("sendMessage: chat not found", 400)
+            client.message.side_effect = send
+            with self.assertRaises(bot.TelegramError):
+                bot.publish(client, report)
+            self.assertEqual([call.args[0] for call in client.message.call_args_list], [8, 9, 9])
+            self.assertEqual(bot.subscribed_chats(client), [9])
+            self.assertEqual(bot.publish(client, report), 0)
+
+    def test_pending_delivery_does_not_stop_next_report(self):
+        first = date(2026, 8, 23)
+        def rows(start, end, **kwargs):
+            yield report_row(day=start), set()
+        def send(client, report):
+            if report["date"] == "2026-08-23":
+                raise bot.TelegramError("network unavailable")
+            return 1
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "reports.sqlite3"
+            with (
+                patch.object(replay, "iter_reports", side_effect=rows),
+                patch.object(replay, "format_report", return_value="ПРАЙМ"),
+                patch.object(monitor, "load_replay_start", return_value=first),
+                patch.object(monitor, "run_next_day", side_effect=lambda *a, **k: replay.run_next_day(*a, path=path, **k)),
+                patch.object(monitor, "pending_deliveries", side_effect=lambda: replay.pending_deliveries(path)),
+                patch.object(monitor, "mark_delivered", side_effect=lambda day: replay.mark_delivered(day, path)),
+                patch.object(monitor, "load_report", side_effect=lambda day, mode: {"date": str(day)}),
+                patch.object(monitor, "publish", side_effect=send),
+            ):
+                for day in ("2026-12-11", "2026-12-12"):
+                    with self.assertRaises(bot.TelegramError):
+                        monitor.replay(Mock(), day)
+                self.assertEqual(replay.pending_deliveries(path), ["2026-08-23"])
+                self.assertEqual(len(replay.saved_reports(path)), 2)
+
     def test_retry_delivery_does_not_advance_the_same_scheduled_day(self):
         day = date(2026, 8, 23)
 

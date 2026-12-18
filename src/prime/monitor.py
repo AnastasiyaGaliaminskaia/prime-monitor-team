@@ -7,7 +7,7 @@ from pathlib import Path
 
 from .aggregate_cache import AggregateCache
 from .analytics_data import AFTER_LAST_DAY
-from .bot import MOSCOW, configured_bot, publish, subscribed_chats
+from .bot import MOSCOW, TelegramError, configured_bot, publish, subscribed_chats
 from .config import get_engine, load_replay_start
 from .market_data import load_cbr_rate, load_imoex
 from .messages import summary_text
@@ -28,24 +28,30 @@ def configure_logging():
 
 def replay(bot=None, scheduled_day=None):
     """Запустить replay команды и доставить всё, что осталось в очереди."""
-    if bot is not None:
-        _deliver_pending(bot)
     result = run_next_day(load_replay_start(), cache=AggregateCache(),
                           run_day=scheduled_day, enqueue_delivery=bot is not None)
     if result is None:
         LOGGER.info("Нет нового отчёта: день уже обработан или история закончилась")
-        return None
-    selected, _ = result
-    LOGGER.info("Отчёт %s сохранён", selected)
+    else:
+        LOGGER.info("Отчёт %s сохранён", result[0])
     if bot is not None:
         _deliver_pending(bot)
-    return load_report(selected, "database")
+    return load_report(result[0], "database") if result else None
 
 
 def _deliver_pending(bot):
+    failed = []
     for selected in pending_deliveries():
-        publish(bot, load_report(selected, "database"))
-        mark_delivered(selected)
+        try:
+            publish(bot, load_report(selected, "database"))
+        except TelegramError:
+            failed.append(selected)
+            LOGGER.warning("Отчёт %s остался в очереди Telegram", selected)
+        else:
+            mark_delivered(selected)
+    if failed:
+        # Ненулевой код запуска активирует сообщение оператору через OnFailure.
+        raise TelegramError(f"Не завершена доставка отчётов: {', '.join(failed)}")
 
 
 def connection_issue(error):
@@ -144,8 +150,10 @@ def main():
             LOGGER.info("Сохранено отчётов: %d", count)
             return 0
         bot = configured_bot() if args.send else None
-        if args.send and (not bot or not subscribed_chats(bot)):
-            parser.error("--send требует токен Telegram и хотя бы один чат с /subscribe")
+        if args.send and not bot:
+            parser.error("--send требует токен Telegram")
+        if args.send and args.command == "report" and not subscribed_chats(bot):
+            parser.error("--send требует хотя бы один чат с /subscribe")
         if args.command == "replay":
             scheduled = datetime.now(MOSCOW).date().isoformat() if args.scheduled else None
             result = replay(bot, scheduled)
