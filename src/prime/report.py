@@ -6,7 +6,7 @@ from datetime import date, timedelta
 import pandas as pd
 
 from .aggregate_cache import AggregateCache
-from .alerts import LOOKBACK_WEEKS, RULES, alert_details, detect_anomalies, update_incidents
+from .alerts import DEFAULT_THRESHOLDS, LOOKBACK_WEEKS, RULES, alert_details, detect_anomalies, update_incidents
 from .analytics_data import AFTER_LAST_DAY, FIRST_DAY, load_churn_cohorts, load_daily, load_payment_channels
 from .config import load_alert_thresholds
 from .factors import channel_revenue_factors, weekly_revenue_factors
@@ -129,7 +129,9 @@ def iter_reports(
 ):
     """Считать отчёты по датам включительно, загружая витрину за диапазон один раз."""
     validate_report_range(start, end)
-    first_event_day = start - timedelta(days=1)
+    one_day = timedelta(days=1)
+    week = timedelta(days=7)
+    first_event_day = start - one_day
     # Начинаем с ближайших двух недель и при пропусках смотрим дальше назад.
     evaluation_start = max(FIRST_DAY, first_event_day - timedelta(weeks=2))
     if open_incidents is not None:
@@ -138,14 +140,22 @@ def iter_reports(
     daily, channels = load_daily(load_start, end, subscriptions=True, cache=cache)
     payments_by_channel = load_payment_channels(max(FIRST_DAY, start - timedelta(days=14)), end, cache=cache)
     dates = [start + timedelta(days=i) for i in range((end - start).days + 1)]
-    thresholds = load_alert_thresholds({metric: rule[3] for metric, rule in RULES.items()})
-    periods = list(dict.fromkeys(
-        (period_end - timedelta(days=length), period_end)
-        for report_date in dates
-        for length in (1, 7)
-        for period_end in (report_date, report_date - timedelta(days=length))
-        if period_end - timedelta(days=length) >= FIRST_DAY
-    ))
+    thresholds = load_alert_thresholds(DEFAULT_THRESHOLDS)
+
+    # Для оттока нужны стартовые когорты текущего и предыдущего периодов.
+    periods = []
+    for report_date in dates:
+        day = report_date - one_day
+        week_start = report_date - week
+        windows = [
+            (day, report_date),
+            (day - one_day, day),
+            (week_start, report_date),
+            (week_start - week, week_start),
+        ]
+        for period_start, period_end in windows:
+            if period_start >= FIRST_DAY:
+                periods.append((period_start, period_end))
     cohorts = load_churn_cohorts(periods, cache=cache)
 
     incidents = (
@@ -159,8 +169,8 @@ def iter_reports(
         return period_metrics(daily, period_start, period_end, churn_cohort=cohorts.get((period_start, period_end)))
 
     for report_date in dates:
-        day = report_date - timedelta(days=1)
-        week_start = report_date - timedelta(days=7)
+        day = report_date - one_day
+        week_start = report_date - week
         assessments = detect_anomalies(daily, day, thresholds)
         incidents, new = update_incidents(assessments, incidents)
         factors = weekly_revenue_factors(daily, report_date)
@@ -171,8 +181,8 @@ def iter_reports(
             "week_start": week_start,
             "day_metrics": period_metrics(daily, day, report_date, churn_cohort=cohorts.get((day, report_date))),
             "week_metrics": period_metrics(daily, week_start, report_date, churn_cohort=cohorts.get((week_start, report_date))),
-            "previous_day_metrics": metrics_for(day - timedelta(days=1), day),
-            "previous_week_metrics": metrics_for(week_start - timedelta(days=7), week_start),
+            "previous_day_metrics": metrics_for(day - one_day, day),
+            "previous_week_metrics": metrics_for(week_start - week, week_start),
             "factors": factors,
             "channel_factors": by_channel,
             "cbr_rate": load_cbr_rate(report_date),

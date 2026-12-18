@@ -37,14 +37,17 @@ def observations(daily, metric, min_attempts=1000):
         direction = "down"
     else:
         raise ValueError(metric)
-    return values.sort_index().asfreq("D"), 1 if direction == "up" else -1
+    sign = 1 if direction == "up" else -1
+    return values.sort_index().asfreq("D"), sign
 
 
 def baseline(values, weeks):
     """Сдвиг на целые недели исключает текущий день и будущее."""
     history = pd.concat([values.shift(7 * i) for i in range(1, weeks + 1)], axis=1)
-    center = history.median(axis=1).where(history.count(axis=1) >= MIN_COMPARABLE_DAYS)
-    mad = history.sub(center, axis=0).abs().median(axis=1)
+    enough_history = history.count(axis=1) >= MIN_COMPARABLE_DAYS
+    center = history.median(axis=1).where(enough_history)
+    deviations = history.sub(center, axis=0).abs()
+    mad = deviations.median(axis=1)
     return center, mad
 
 
@@ -56,7 +59,8 @@ def evaluate(values, center, mad, sign, change, coefficient, *, absolute=False):
     deviation = (values - center) * sign
     alarm = (deviation - threshold).round(9).gt(0) & checked
     # Пропуск сохраняет состояние. Закрывает только подтверждённая норма.
-    opened = alarm.where(checked).ffill().eq(True).fillna(False)
+    last_result = alarm.where(checked).ffill()
+    opened = last_result.eq(True).fillna(False)
     new = alarm & ~opened.shift(fill_value=False)
     return pd.DataFrame(dict(actual=values, median=center, limit=center + sign * threshold,
                              checked=checked, alarm=alarm, new=new, opened=opened))
@@ -72,7 +76,8 @@ def summarize(trace, metric, mask=None):
         isolated = isolated[mask]
     checked = int(trace.checked.sum())
     alarms = int(trace.alarm.sum())
-    lengths = trace.opened.groupby(trace.new.cumsum()).sum()
+    incident_number = trace.new.cumsum()
+    lengths = trace.opened.groupby(incident_number).sum()
     lengths = lengths[lengths > 0]
     known = trace.index.isin(pd.to_datetime(EVENTS.get(metric, [])))
     potential = int((isolated & ~known).sum())
@@ -86,16 +91,22 @@ def summarize(trace, metric, mask=None):
 
 def backtest(daily, grid=None, split="2026-01-01", min_attempts=1000):
     """Проверить все сочетания на полной истории и двух временных отрезках."""
+    if grid is None:
+        grid = GRID
     rows = []
-    for metric, changes in (GRID if grid is None else grid).items():
+    for metric, changes in grid.items():
         values, sign = observations(daily, metric, min_attempts)
+        # История общая для всех настроек. По периодам разделяем только итоги.
+        before = values.index < pd.Timestamp(split)
+        periods = {"all": None, "train": before, "test": ~before}
         for weeks in (4, 6, 8, 12):
             center, mad = baseline(values, weeks)
             for coefficient, change in product((3, 4, 5), changes):
                 trace = evaluate(values, center, mad, sign, change, coefficient,
                                  absolute=metric == "failed_payment_rate")
-                before = trace.index < pd.Timestamp(split)
-                for period, mask in (("all", None), ("train", before), ("test", ~before)):
-                    rows.append(dict(metric=metric, weeks=weeks, coefficient=coefficient,
-                                     change=change, period=period, **summarize(trace, metric, mask)))
+                for period, mask in periods.items():
+                    row = dict(metric=metric, weeks=weeks, coefficient=coefficient,
+                               change=change, period=period)
+                    row.update(summarize(trace, metric, mask))
+                    rows.append(row)
     return pd.DataFrame(rows)

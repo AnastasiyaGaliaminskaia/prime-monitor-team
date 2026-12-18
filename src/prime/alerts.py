@@ -1,17 +1,18 @@
 """Правила бизнес-алёртов для дневной витрины ПРАЙМ."""
 
 from datetime import date
-from statistics import median
 
 import pandas as pd
 
 LOOKBACK_WEEKS = 8
 MIN_COMPARABLE_DAYS = 4
+MAD_MULTIPLIER = 4
 RULES = {
     "ended_subscriptions": ("subscription_quality", "reconciled", "up", 0.50),
     "revenue": ("payments_complete", True, "down", 0.20),
     "average_payment": ("payments_complete", True, "up", 0.15),
 }
+DEFAULT_THRESHOLDS = {metric: change for metric, (_, _, _, change) in RULES.items()}
 
 
 def _baseline_days(day: pd.Timestamp) -> list[pd.Timestamp]:
@@ -23,9 +24,11 @@ def detect_anomalies(daily: pd.DataFrame, day: date, thresholds: dict[str, float
     day = pd.Timestamp(day)
     current = daily.reindex([day]).iloc[0]
     same_weekday = daily.reindex(_baseline_days(day))
+    if thresholds is None:
+        thresholds = DEFAULT_THRESHOLDS
     result = {}
 
-    for metric, (quality, valid, direction, minimum_change) in RULES.items():
+    for metric, (quality, valid, direction, _) in RULES.items():
         observed = current[metric]
         if pd.isna(current[quality]) or current[quality] != valid or pd.isna(observed):
             result[metric] = {"status": "missing_data"}
@@ -35,10 +38,10 @@ def detect_anomalies(daily: pd.DataFrame, day: date, thresholds: dict[str, float
             result[metric] = {"status": "insufficient_history"}
             continue
 
-        expected = median(history)
-        mad = median(abs(history - expected))
-        minimum_change = minimum_change if thresholds is None else thresholds[metric]
-        threshold = max(abs(expected) * minimum_change, 4 * mad)
+        expected = history.median()
+        mad = (history - expected).abs().median()
+        minimum = abs(expected) * thresholds[metric]
+        threshold = max(minimum, MAD_MULTIPLIER * mad)
         deviation = observed - expected if direction == "up" else expected - observed
         result[metric] = {
             # Погрешность float при точном равенстве порогу не должна открывать инцидент.
@@ -74,13 +77,15 @@ def _leading_channel(daily: pd.DataFrame, channels: pd.DataFrame, day: date) -> 
     rows = channels.loc[channels["day"].isin(totals.index)]
     invalid = (rows.duplicated(["day", "channel"], keep=False)
                | rows["channel"].isna() | rows["ended_subs"].isna() | rows["ended_subs"].lt(0))
-    rows = rows.loc[~rows["day"].isin(rows.loc[invalid, "day"])]
+    invalid_days = rows.loc[invalid, "day"]
+    rows = rows.loc[~rows["day"].isin(invalid_days)]
     if rows.empty or current not in totals.index:
         return {}
 
     # Отсутствие канала означает ноль только за сутки с полной разбивкой.
     counts = rows.pivot(index="day", columns="channel", values="ended_subs").fillna(0)
-    counts = counts.loc[counts.sum(axis=1).eq(totals.reindex(counts.index))]
+    complete = counts.sum(axis=1).eq(totals.reindex(counts.index))
+    counts = counts.loc[complete]
     if current not in counts.index or len(counts) - 1 < MIN_COMPARABLE_DAYS:
         return {}
 

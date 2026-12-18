@@ -4,6 +4,13 @@ from datetime import date, timedelta
 
 import pandas as pd
 
+PAYMENT_METRICS = (
+    "revenue", "payments_count", "average_payment", "new_paying_clients", "failed_payment_rate",
+)
+SUBSCRIPTION_METRICS = (
+    "active_subscriptions", "ended_subscriptions", "new_subscriptions", "churn_rate",
+)
+
 
 def revenue(payments: list[dict]) -> float:
     """Сумма успешных списаний. Старые записи без ключа status уже отфильтрованы."""
@@ -22,25 +29,28 @@ def payment_totals(
 ) -> tuple[int | None, float | None, dict[date, str]]:
     """Число платежей, выручка и причины пропуска по дням UTC."""
     period = _calendar_period(daily, start, end)
-    columns = ["payments_count", "total_revenue"]
+    return _period_payments(period)
+
+
+def _period_payments(period: pd.DataFrame) -> tuple[int | None, float | None, dict[date, str]]:
+    """Проверить каждый день перед суммированием платежей за период."""
     complete = period["payments_complete"].eq(True).fillna(False)
-    has_values = period[columns].notna().all(axis=1)
-    issues = {
-        day.date(): (
-            str(period.at[day, "payment_quality"])
-            if not complete.at[day] and pd.notna(period.at[day, "payment_quality"])
-            else "missing_daily_payment_data"
-        )
-        for day in period.index[~(complete & has_values)]
-    }
     counts = period["payments_count"]
     amounts = period["total_revenue"]
+    has_values = counts.notna() & amounts.notna()
+    issues = {}
+    for day in period.index[~(complete & has_values)]:
+        reason = "missing_daily_payment_data"
+        if not complete.at[day] and pd.notna(period.at[day, "payment_quality"]):
+            reason = str(period.at[day, "payment_quality"])
+        issues[day.date()] = reason
+
     invalid = counts.lt(0) | amounts.lt(0) | (counts.eq(0) != amounts.eq(0))
     for day in period.index[complete & has_values & invalid]:
         issues[day.date()] = "invalid_payment_totals"
     if issues:
         return None, None, issues
-    return int(period["payments_count"].sum()), float(period["total_revenue"].sum()), issues
+    return int(counts.sum()), float(amounts.sum()), issues
 
 
 def period_metrics(
@@ -57,27 +67,27 @@ def period_metrics(
     churn_cohort содержит число активных на начало периода и число завершившихся из них.
     Средний платёж и доля оттока отсутствуют при нулевом знаменателе.
     """
-    payments, total_revenue, payment_issues = payment_totals(daily, start, end)
     period = _calendar_period(daily, start, end)
+    payments, total_revenue, payment_issues = _period_payments(period)
     quality = period["subscription_quality"]
     ended = period["ended_subs"]
     valid_subscriptions = quality.eq("reconciled").fillna(False) & ended.notna()
-    subscription_issues = {
-        day.date(): (
-            str(quality.at[day])
-            if pd.notna(quality.at[day]) and quality.at[day] != "reconciled"
-            else "missing_daily_subscription_data"
-        )
-        for day in period.index[~valid_subscriptions]
-    }
+    subscription_issues = {}
+    for day in period.index[~valid_subscriptions]:
+        reason = quality.at[day]
+        if pd.isna(reason) or reason == "reconciled":
+            reason = "missing_daily_subscription_data"
+        subscription_issues[day.date()] = str(reason)
     last_active = period["active_subs_eod"].iloc[-1]
 
-    issues = {
-        **{metric: payment_issues for metric in ("revenue", "payments_count", "average_payment", "new_paying_clients", "failed_payment_rate")
-           if payment_issues},
-        **{metric: subscription_issues for metric in ("active_subscriptions", "ended_subscriptions", "new_subscriptions", "churn_rate")
-           if subscription_issues},
-    }
+    issues = {}
+    if payment_issues:
+        for metric in PAYMENT_METRICS:
+            issues[metric] = payment_issues
+    if subscription_issues:
+        for metric in SUBSCRIPTION_METRICS:
+            issues[metric] = subscription_issues
+
     if payments == 0:
         issues["average_payment"] = {"period": "no_successful_payments"}
     if not subscription_issues and pd.isna(last_active):

@@ -60,20 +60,29 @@ def three_factor_revenue(daily: pd.DataFrame, report_date: date) -> dict:
     issues = total["issues"].copy()
     result = {"issues": issues, "base_effect": None, "frequency_effect": None,
               "average_payment_effect": None}
-    for label, start in (("previous", total["previous_start"]), ("current", total["current_start"])):
-        days = daily.reindex(index=pd.date_range(start, periods=7),
-                             columns=["active_subs_eod", "subscription_quality"])
-        base = days["active_subs_eod"]
+    for label in ("previous", "current"):
         key = label + "_week"
         if key in issues:
             continue
-        if not days["subscription_quality"].fillna("").eq("reconciled").all() or base.isna().any():
+
+        start = total[label + "_start"]
+        days = daily.reindex(index=pd.date_range(start, periods=7),
+                             columns=["active_subs_eod", "subscription_quality"])
+        base = days["active_subs_eod"]
+        reconciled = days["subscription_quality"].fillna("").eq("reconciled")
+        if not reconciled.all() or base.isna().any():
             issues[key] = {"period": "incomplete_active_base"}
-        elif base.lt(0).any() or base.mean() == 0:
+            continue
+
+        average_base = float(base.mean())
+        if base.lt(0).any() or average_base == 0:
             issues[key] = {"period": "invalid_active_base"}
-        else:
-            count = total[label + "_payment_count"]
-            result[label] = (float(base.mean()), count / float(base.mean()), total[label + "_revenue"] / count)
+            continue
+
+        count = total[label + "_payment_count"]
+        frequency = count / average_base
+        average_payment = total[label + "_revenue"] / count
+        result[label] = (average_base, frequency, average_payment)
     if issues:
         return result
 
@@ -140,9 +149,13 @@ def channel_revenue_factors(channel_daily: pd.DataFrame, total: dict) -> dict:
         return {"reason": "channel_totals_mismatch", "channels": [], "leading": None}
 
     difference = r1 - r0
-    leading = next((row for row in contributions if row["delta"] * difference > 0), None)
+    # Каналы уже упорядочены по модулю вклада. Берём первый с тем же направлением.
+    leading = None
+    for row in contributions:
+        if row["delta"] * difference > 0:
+            leading = dict(row, payment_count_effect=None, average_payment_effect=None)
+            break
     if leading is not None:
-        leading = dict(leading, payment_count_effect=None, average_payment_effect=None)
         n0, n1 = leading["previous_payment_count"], leading["current_payment_count"]
         if n0 and n1:
             leading["payment_count_effect"], leading["average_payment_effect"] = _chain_effects(
