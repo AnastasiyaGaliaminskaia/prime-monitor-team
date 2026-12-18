@@ -4,7 +4,8 @@ import logging
 import math
 import os
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from time import sleep
 from xml.etree import ElementTree
@@ -44,26 +45,76 @@ class IndexChange:
 
 
 def _get(url: str, params: dict, source: str, *, verify: bool | str = True) -> requests.Response | None:
-    for attempt in (1, 2):
+    """Выполняет HTTP-запрос с повторами при временных ошибках."""
+    max_attempts = 3
+
+    for attempt in range(1, max_attempts + 1):
+        retry_delay = None
+
         try:
-            response = requests.get(url, params=params, timeout=HTTP_TIMEOUT, verify=verify)
+            response = requests.get(
+                url,
+                params=params,
+                timeout=HTTP_TIMEOUT,
+                verify=verify,
+            )
             response.raise_for_status()
             return response
+
         except requests.exceptions.SSLError:
             log.warning("%s: не удалось проверить TLS-сертификат", source)
             return None
+
         except requests.exceptions.HTTPError as error:
-            status = error.response.status_code
-            log.warning("%s: попытка %d, HTTP %d", source, attempt, status)
-            if status != 429 and not 500 <= status < 600:
+            response = error.response
+            status = response.status_code if response is not None else None
+            log.warning("%s: попытка %d/%d, HTTP %s", source, attempt, max_attempts, status)
+
+            # Повторяем только временные HTTP-ошибки: Too Many Requests и 5xx.
+            if status != 429 and (status is None or not 500 <= status < 600):
                 return None
+
+            if response is not None:
+                retry_after = response.headers.get("Retry-After")
+                if retry_after:
+                    try:
+                        retry_delay = max(0.0, float(retry_after))
+                    except ValueError:
+                        try:
+                            retry_at = parsedate_to_datetime(retry_after)
+                            if retry_at.tzinfo is None:
+                                retry_at = retry_at.replace(tzinfo=timezone.utc)
+                            retry_delay = max(
+                                0.0,
+                                (retry_at - datetime.now(timezone.utc)).total_seconds(),
+                            )
+                        except (TypeError, ValueError, OverflowError):
+                            log.warning("%s: некорректный Retry-After: %r", source, retry_after)
+
+        except requests.exceptions.ChunkedEncodingError as error:
+            log.warning(
+                "%s: попытка %d/%d, обрыв передачи данных (%s)",
+                source, attempt, max_attempts, type(error).__name__,
+            )
+
         except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as error:
-            log.warning("%s: попытка %d, %s", source, attempt, type(error).__name__)
+            log.warning(
+                "%s: попытка %d/%d, временная ошибка соединения (%s)",
+                source, attempt, max_attempts, type(error).__name__,
+            )
+
         except (requests.exceptions.RequestException, OSError) as error:
             log.warning("%s: запрос не выполнен (%s)", source, type(error).__name__)
             return None
-        if attempt == 1:
-            sleep(1)
+
+        if attempt < max_attempts:
+            # Если сервер прислал Retry-After, соблюдаем его; иначе используем
+            # короткую экспоненциальную паузу: 1, затем 2 секунды.
+            delay = retry_delay if retry_delay is not None else 2 ** (attempt - 1)
+            log.info("%s: повтор запроса через %.1f сек.", source, delay)
+            sleep(delay)
+
+    log.error("%s: запрос не выполнен после %d попыток", source, max_attempts)
     return None
 
 
@@ -81,7 +132,7 @@ def load_cbr_rate(report_date: date) -> ExchangeRate | None:
         rate = float(usd.findtext("Value", "").replace(",", ".")) / int(usd.findtext("Nominal", ""))
         if effective_date > report_date or not math.isfinite(rate) or rate <= 0:
             raise ValueError("Курс не соответствует дате отчёта")
-    except (ElementTree.ParseError, KeyError, StopIteration, ValueError, ZeroDivisionError):
+    except (ElementTree.ParseError, KeyError, StopIteration, ValueError, ZeroDivisionError, LookupError):
         log.warning("%s: нет корректного USD/RUB на %s", source, report_date)
         return None
 
@@ -123,7 +174,7 @@ def load_imoex(report_date: date) -> IndexChange | None:
                 if trade_date in by_day and by_day[trade_date] != close:
                     raise ValueError("Несколько значений закрытия за дату")
                 by_day[trade_date] = close
-    except (ValueError, KeyError, TypeError, IndexError, AttributeError):
+    except (ValueError, KeyError, TypeError, IndexError, AttributeError, OverflowError):
         log.warning("%s: некорректная история IMOEX на %s", source, report_date)
         return None
 
