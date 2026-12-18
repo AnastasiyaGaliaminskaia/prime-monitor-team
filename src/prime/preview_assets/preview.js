@@ -251,7 +251,11 @@ function drawFactors() {
     const center = (index + .5) * slot;
     const top = Math.min(y(start), y(end));
     ctx.fillStyle = colors[index];
-    ctx.fillRect(center - barWidth / 2, top, barWidth, Math.max(2, Math.abs(y(end) - y(start))));
+    if (start === end) {
+      line(ctx, center - barWidth / 2, top, center + barWidth / 2, top, "#80958a");
+    } else {
+      ctx.fillRect(center - barWidth / 2, top, barWidth, Math.abs(y(end) - y(start)));
+    }
     if (index < 3) line(ctx, center + barWidth / 2, y(connectors[index]),
       center + slot - barWidth / 2, y(connectors[index]), "#80958a");
     ctx.fillStyle = "#4f655b";

@@ -62,6 +62,33 @@ class PresentationTests(unittest.TestCase):
         self.assertIsNone(incomplete["metrics"][0]["value"])
         self.assertIsNotNone(incomplete["metrics"][3]["value"])
 
+    def test_continuing_incident_is_visible_without_another_alert(self):
+        first = load_data_day("2026-08-22", mode="demo")
+        second = load_data_day("2026-08-23", mode="demo")
+        self.assertEqual(len(first["new_alerts"]), 1)
+        self.assertEqual(second["new_alerts"], [])
+        self.assertIn("Инцидент продолжается", bot.event_list(second, "day"))
+        self.assertEqual(second["events"][0]["last_date"], "2026-08-23")
+
+        from prime.presentation import _demo_reports
+        rows = [row for row in _demo_reports() if row["day"] == "2026-08-23"]
+        view = _render(rows, None, "demo")
+        self.assertEqual(view["events"][0]["date"], "2026-08-23")
+        self.assertIn("Инцидент продолжается", view["events"][0]["detail"])
+        self.assertEqual(view["new_alerts"], [])
+
+    def test_recovered_quality_check_is_removed_and_can_fail_again(self):
+        rows = []
+        for offset, sessions_ok in enumerate((False, True, False)):
+            day = date(2026, 8, 23 + offset)
+            row = report_row(day, issue=True)
+            row["quality_checks"].append({"name": "Записи о сессиях", "ok": sessions_ok, "detail": ""})
+            rows.append(replay._jsonable(row))
+        views = [_render(rows, date(2026, 8, 22 + offset), "database") for offset in range(3)]
+        self.assertEqual([len(view["new_alerts"]) for view in views], [1, 0, 1])
+        self.assertNotIn("Записи о сессиях", bot.event_list(views[1], "day"))
+        self.assertIn("Записи о сессиях", bot.event_list(views[2], "day"))
+
     def test_bot_callback_edits_original_message_and_marks_active_section(self):
         client = Mock()
         with patch.object(bot, "load_data_day", side_effect=lambda day: load_data_day(day, "demo")):
