@@ -103,6 +103,7 @@ def publish(bot, report):
     messages += [(f"alert:{event['id']}", alert_text(event, report["source"], html=True))
                  for event in report["new_alerts"]]
     delivered = 0
+    failures = 0
     for chat in chats:
         for item, body in messages:
             key = (bot.bot_id, chat, f"{report['mode']}:{item}")
@@ -114,14 +115,23 @@ def publish(bot, report):
                     options = {"reply_markup": menu(report, "report")} if item.startswith("report:") else {}
                     bot.message(chat, body, **options)
                 except TelegramError as error:
-                    if error.status != 403:
-                        raise
-                    conn.execute("UPDATE bot_chats SET subscribed=0 WHERE bot=? AND chat=?", (bot.bot_id, chat))
-                    LOGGER.info("Чат недоступен, рассылка для него отключена.")
+                    unavailable = error.status == 403 or (
+                        error.status == 400 and "chat not found" in str(error).lower()
+                    )
+                    if unavailable:
+                        conn.execute("UPDATE bot_chats SET subscribed=0 WHERE bot=? AND chat=?", (bot.bot_id, chat))
+                        LOGGER.warning("Чат недоступен (%s), подписка отключена. Не доставлено: %s", error.status, item)
+                    else:
+                        LOGGER.warning("Не доставлено в Telegram: %s (код %s). Повтор из очереди.",
+                                       item, error.status)
+                    failures += 1
                     break
                 conn.execute("INSERT INTO bot_deliveries VALUES (?, ?, ?)", key)
                 delivered += 1
                 LOGGER.info("Доставлено в Telegram: %s", item)
+    if failures:
+        # Уже отправленные сообщения записаны и будут пропущены при повторе.
+        raise TelegramError(f"Рассылка не завершена для {failures} чатов")
     return delivered
 
 

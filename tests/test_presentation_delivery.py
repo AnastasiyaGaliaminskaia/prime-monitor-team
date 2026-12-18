@@ -1,6 +1,7 @@
 """Проверки стыка командного replay с интерфейсом и рассылкой."""
 import json
 import sqlite3
+import sys
 import unittest
 from contextlib import closing
 from datetime import date
@@ -61,6 +62,33 @@ class PresentationTests(unittest.TestCase):
         self.assertEqual([event["type"] for event in incomplete["events"]], ["business", "quality"])
         self.assertIsNone(incomplete["metrics"][0]["value"])
         self.assertIsNotNone(incomplete["metrics"][3]["value"])
+
+    def test_continuing_incident_is_visible_without_another_alert(self):
+        first = load_data_day("2026-08-22", mode="demo")
+        second = load_data_day("2026-08-23", mode="demo")
+        self.assertEqual(len(first["new_alerts"]), 1)
+        self.assertEqual(second["new_alerts"], [])
+        self.assertIn("Инцидент продолжается", bot.event_list(second, "day"))
+        self.assertEqual(second["events"][0]["last_date"], "2026-08-23")
+
+        from prime.presentation import _demo_reports
+        rows = [row for row in _demo_reports() if row["day"] == "2026-08-23"]
+        view = _render(rows, None, "demo")
+        self.assertEqual(view["events"][0]["date"], "2026-08-23")
+        self.assertIn("Инцидент продолжается", view["events"][0]["detail"])
+        self.assertEqual(view["new_alerts"], [])
+
+    def test_recovered_quality_check_is_removed_and_can_fail_again(self):
+        rows = []
+        for offset, sessions_ok in enumerate((False, True, False)):
+            day = date(2026, 8, 23 + offset)
+            row = report_row(day, issue=True)
+            row["quality_checks"].append({"name": "Записи о сессиях", "ok": sessions_ok, "detail": ""})
+            rows.append(replay._jsonable(row))
+        views = [_render(rows, date(2026, 8, 22 + offset), "database") for offset in range(3)]
+        self.assertEqual([len(view["new_alerts"]) for view in views], [1, 0, 1])
+        self.assertNotIn("Записи о сессиях", bot.event_list(views[1], "day"))
+        self.assertIn("Записи о сессиях", bot.event_list(views[2], "day"))
 
     def test_bot_callback_edits_original_message_and_marks_active_section(self):
         client = Mock()
@@ -161,6 +189,51 @@ class DeliveryTests(unittest.TestCase):
         self.assertIn("reply_markup", summary.kwargs)
         self.assertIn("Рост числа завершённых подписок", alert.args[1])
 
+    def test_unavailable_chat_does_not_block_other_subscribers(self):
+        client = Mock(bot_id="test-bot")
+        report = load_data_day("2026-08-22", mode="demo")
+        with TemporaryDirectory() as folder, patch.object(store, "env", return_value={
+            "PRIME_MONITOR_DB": str(Path(folder) / "telegram.sqlite3")
+        }):
+            for chat in (8, 9):
+                bot.handle(client, {"message": {"chat": {"type": "private", "id": chat}, "text": "/subscribe"}})
+            client.message.reset_mock()
+            def send(chat, *args, **kwargs):
+                if chat == 8:
+                    raise bot.TelegramError("sendMessage: chat not found", 400)
+            client.message.side_effect = send
+            with self.assertRaises(bot.TelegramError):
+                bot.publish(client, report)
+            self.assertEqual([call.args[0] for call in client.message.call_args_list], [8, 9, 9])
+            self.assertEqual(bot.subscribed_chats(client), [9])
+            self.assertEqual(bot.publish(client, report), 0)
+
+    def test_pending_delivery_does_not_stop_next_report(self):
+        first = date(2026, 8, 23)
+        def rows(start, end, **kwargs):
+            yield report_row(day=start), set()
+        def send(client, report):
+            if report["date"] == "2026-08-23":
+                raise bot.TelegramError("network unavailable")
+            return 1
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "reports.sqlite3"
+            with (
+                patch.object(replay, "iter_reports", side_effect=rows),
+                patch.object(replay, "format_report", return_value="ПРАЙМ"),
+                patch.object(monitor, "load_replay_start", return_value=first),
+                patch.object(monitor, "run_next_day", side_effect=lambda *a, **k: replay.run_next_day(*a, path=path, **k)),
+                patch.object(monitor, "pending_deliveries", side_effect=lambda: replay.pending_deliveries(path)),
+                patch.object(monitor, "mark_delivered", side_effect=lambda day: replay.mark_delivered(day, path)),
+                patch.object(monitor, "load_report", side_effect=lambda day, mode: {"date": str(day)}),
+                patch.object(monitor, "publish", side_effect=send),
+            ):
+                for day in ("2026-12-11", "2026-12-12"):
+                    with self.assertRaises(bot.TelegramError):
+                        monitor.replay(Mock(), day)
+                self.assertEqual(replay.pending_deliveries(path), ["2026-08-23"])
+                self.assertEqual(len(replay.saved_reports(path)), 2)
+
     def test_retry_delivery_does_not_advance_the_same_scheduled_day(self):
         day = date(2026, 8, 23)
 
@@ -188,6 +261,67 @@ class DeliveryTests(unittest.TestCase):
                 with closing(sqlite3.connect(path)) as conn:
                     self.assertEqual(conn.execute("SELECT last_date FROM replay_state").fetchone(), ("2026-08-23",))
                     self.assertEqual(conn.execute("SELECT COUNT(*) FROM report_payloads").fetchone(), (1,))
+
+
+class MonitorCommandTests(unittest.TestCase):
+    def test_demo_cannot_call_working_database_or_bot(self):
+        for command in (
+            ["replay", "--send"], ["sync", "--start", "2026-08-22", "--end", "2026-08-24"],
+            ["backfill", "--start", "2026-08-23", "--end", "2026-08-24"],
+            ["report", "--date", "2026-08-23", "--send"], ["notify-failure"],
+        ):
+            with (
+                self.subTest(command=command),
+                patch.object(sys, "argv", ["monitor", *command]),
+                patch.object(monitor, "env", return_value={"PRIME_SOURCE": "demo"}),
+                patch.object(monitor, "configured_bot") as client,
+                patch.object(monitor, "run_backfill") as backfill,
+                patch.object(monitor, "run_next_day") as replay_day,
+                patch.object(monitor, "configure_logging") as logging_setup,
+            ):
+                with self.assertRaises(SystemExit) as error:
+                    monitor.main()
+                self.assertEqual(error.exception.code, 2)
+                for call in (client, backfill, replay_day, logging_setup):
+                    call.assert_not_called()
+
+    def test_backfill_and_sync_agree_on_date_convention(self):
+        for command, start in (("backfill", "2026-08-31"), ("sync", "2026-08-30")):
+            with (
+                patch.object(sys, "argv", ["monitor", command, "--start", start, "--end", start]),
+                patch.object(monitor, "env", return_value={}),
+                patch.object(monitor, "configure_logging"),
+                patch.object(monitor, "run_backfill", return_value=1) as run,
+            ):
+                self.assertEqual(monitor.main(), 0)
+                self.assertEqual(run.call_args.args, (date(2026, 8, 31), date(2026, 8, 31)))
+
+    def test_doctor_requires_database_and_allows_partial_external_data(self):
+        engine = Mock()
+        engine.connect.return_value.__enter__ = Mock(return_value=Mock())
+        engine.connect.return_value.__exit__ = Mock(return_value=False)
+        with (
+            patch.object(monitor, "saved_reports", return_value=[]),
+            patch.object(monitor, "load_cbr_rate", return_value=Mock()),
+            patch.object(monitor, "load_imoex", return_value=None),
+            patch.object(monitor, "get_engine", return_value=engine),
+            patch.object(monitor, "env", return_value={}) as config,
+        ):
+            self.assertFalse(monitor.check_connections(date(2026, 8, 22)))
+            config.return_value = {"PRIME_DSN": "configured"}
+            self.assertTrue(monitor.check_connections(date(2026, 8, 22)))
+
+    def test_error_log_does_not_expose_exception_credentials(self):
+        with (
+            patch.object(sys, "argv", ["monitor", "report", "--date", "2026-08-23"]),
+            patch.object(monitor, "env", return_value={}),
+            patch.object(monitor, "configure_logging"),
+            patch.object(monitor, "build_day", side_effect=ValueError("test-password-123")),
+            self.assertLogs(monitor.LOGGER, level="ERROR") as log,
+        ):
+            self.assertEqual(monitor.main(), 1)
+        self.assertNotIn("test-password-123", " ".join(log.output))
+        self.assertIn("2026-08-23", " ".join(log.output))
 
 
 if __name__ == "__main__":

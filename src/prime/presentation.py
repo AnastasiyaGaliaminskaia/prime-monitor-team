@@ -62,47 +62,78 @@ def issues_text(issues):
     ]
 
 
+def _business_event(day, metric, alert, continuing=False):
+    observed, expected = alert["observed"], alert["expected"]
+    digits, unit = (0, " подписок") if metric == "ended_subscriptions" else (2, " ₽")
+    change = compare(observed, expected)
+    delta = f" ({change:+.1f}%)".replace(".", ",") if change is not None else ""
+    detail = f"{number(observed, digits)}{unit} при обычном значении {number(expected, digits)}{unit}{delta}."
+    if "channel" in alert:
+        detail += f" Ведущий канал: {alert['channel']} ({alert['channel_count']} завершений)."
+    if continuing:
+        detail = "Инцидент продолжается. " + detail
+    return {
+        "id": f"{day}:{metric}", "date": day, "last_date": day, "type": "business",
+        "title": ALERT_TITLES.get(metric, metric), "detail": detail,
+        "action": ALERT_ACTIONS.get(metric, "Посмотрите динамику и данные за эту дату."),
+    }
+
+
 def _events(rows):
     events = []
+    previous_day = None
+    previous_failures = set()
     quality = None
-    quality_failures = {}
+    business = {}
+    new_events = []
     for row in rows:
         day = row["day"]
+        consecutive = previous_day == (date.fromisoformat(day) - DAY).isoformat()
+        if not consecutive:
+            previous_failures = set()
+            quality = None
+            business = {}
+        new_events = []
         failures = [item["name"] for item in row.get("quality_checks", ()) if not item["ok"]]
+        failed = set(failures)
         if failures:
-            if (
-                quality is not None
-                and date.fromisoformat(day) - DAY == date.fromisoformat(quality["last_date"])
-                and quality_failures.keys() >= set(failures)
-            ):
+            if quality is not None and failed == previous_failures:
                 quality["last_date"] = day
             else:
-                quality_failures = {}
                 quality = {
                     "id": f"{day}:quality", "date": day, "last_date": day, "type": "quality",
                     "title": "Неполные или некорректные данные",
+                    "detail": ", ".join(failures) + ".",
                     "action": "Проверьте дневные выгрузки.",
                 }
                 events.append(quality)
-            quality_failures.update(dict.fromkeys(failures))
-            quality["detail"] = ", ".join(quality_failures) + "."
+                if failed - previous_failures:
+                    new_events.append(quality.copy())
         else:
             quality = None
-        for alert in row.get("new_alerts", ()):
-            key = alert["metric"]
-            observed, expected = alert["observed"], alert["expected"]
-            digits, unit = (0, " подписок") if key == "ended_subscriptions" else (2, " ₽")
-            change = compare(observed, expected)
-            delta = f" ({change:+.1f}%)".replace(".", ",") if change is not None else ""
-            detail = f"{number(observed, digits)}{unit} при обычном значении {number(expected, digits)}{unit}{delta}."
-            if "channel" in alert:
-                detail += f" Ведущий канал: {alert['channel']} ({alert['channel_count']} завершений)."
-            events.append({
-                "id": f"{day}:{key}", "date": day, "last_date": day, "type": "business",
-                "title": ALERT_TITLES.get(key, key), "detail": detail,
-                "action": ALERT_ACTIONS.get(key, "Посмотрите динамику и данные за эту дату."),
-            })
-    return events
+        previous_failures = failed
+        previous_day = day
+
+        # Сохранённые оценки описывают каждый день, new_alerts — только начало инцидента.
+        new_alerts = {alert["metric"]: alert for alert in row.get("new_alerts", ())}
+        assessments = {metric: alert for metric, alert in row.get("alert_assessments", {}).items()
+                       if alert["status"] == "anomaly"}
+        assessments.update(new_alerts)
+        active = {}
+        for metric, alert in assessments.items():
+            event = _business_event(day, metric, alert, continuing=metric not in new_alerts)
+            if metric in new_alerts:
+                new_events.append(event.copy())
+            if metric in business and metric not in new_alerts:
+                previous = business[metric]
+                previous["last_date"] = day
+                previous["detail"] = event["detail"]
+                event = previous
+            else:
+                events.append(event)
+            active[metric] = event
+        business = active
+    return events, new_events
 
 
 @lru_cache(maxsize=1)
@@ -132,13 +163,18 @@ def _demo_reports():
             {"name": "Снимок активных подписок", "ok": True, "detail": "Снимок на конец дня доступен."},
         ]
         alerts = []
-        if row["date"] == "2026-08-22":
-            alerts.append({"metric": "ended_subscriptions", "observed": row["ended_subscriptions"],
-                           "expected": median(item["ended_subscriptions"] for item in rows[index - 21:index:7])})
+        assessments = {}
+        if row["date"] in {"2026-08-22", "2026-08-23"}:
+            alert = {"metric": "ended_subscriptions", "observed": row["ended_subscriptions"],
+                     "expected": median(item["ended_subscriptions"] for item in rows[index - 21:index:7])}
+            assessments["ended_subscriptions"] = {**alert, "status": "anomaly"}
+            if row["date"] == "2026-08-22":
+                alerts.append(alert)
         demo.append({
             "report_date": (day + DAY).isoformat(), "day": day.isoformat(),
             "day_metrics": row, "week_metrics": weekly,
             "factors": factors, "quality_checks": checks, "new_alerts": alerts,
+            "alert_assessments": assessments,
         })
     return demo
 
@@ -209,7 +245,7 @@ def _render(rows, selected, mode):
             "week_issues": issues_text(row["week_metrics"].get("issues", {}).get(key, {})),
         })
 
-    events = _events([item for item in rows if item["day"] <= row["day"]])
+    events, new_events = _events([item for item in rows if item["day"] <= row["day"]])
     history = []
     start = date.fromisoformat(first["day"])
     for offset in range((day - start).days + 1):
@@ -230,7 +266,7 @@ def _render(rows, selected, mode):
         "cbr_status": "ok" if rate else "unavailable",
         "imoex": row.get("imoex"), "channel_factors": row.get("channel_factors"),
         "checks": checks, "week_checks": week_checks, "events": events,
-        "new_alerts": [item for item in events if item["date"] == row["day"]],
+        "new_alerts": new_events,
         "status": "quality" if any(not item["ok"] for item in checks) else
                   "business" if row.get("new_alerts") or
                   any(item["status"] == "anomaly" for item in row.get("alert_assessments", {}).values()) else "normal",
