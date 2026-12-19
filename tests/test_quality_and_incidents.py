@@ -1,6 +1,7 @@
 """Регрессии качества данных, кэширования и повторного прогона."""
 
 import io
+import os
 import sqlite3
 import sys
 import unittest
@@ -143,8 +144,96 @@ class AggregateCacheTests(unittest.TestCase):
                 cached = load_payment_channels(start, end, cache=cache)
             pd.testing.assert_frame_equal(original, cached)
 
+    def test_refresh_updates_other_ranges_of_same_aggregate(self):
+        day = {"start": date(2026, 6, 9), "end": date(2026, 6, 10)}
+        longer = {"start": date(2026, 6, 8), "end": day["end"]}
+        old = pd.DataFrame({"revenue": [100]})
+        corrected = pd.DataFrame({"revenue": [200]})
+
+        def no_database():
+            self.fail("Ожидалось чтение из кэша")
+
+        with TemporaryDirectory() as folder:
+            cache = AggregateCache(Path(folder))
+            for name in ("daily_payments_v2", "daily_payments_v2-other", "subscription_movements"):
+                cache.read(name, day, lambda: old)
+
+            refresh = AggregateCache(cache.directory, refresh=True)
+            refresh.read("daily_payments_v2", longer, lambda: corrected)
+            result = cache.read("daily_payments_v2", day, lambda: corrected)
+            pd.testing.assert_frame_equal(result, corrected)
+            reopened = AggregateCache(cache.directory)
+            for params in (day, longer):
+                pd.testing.assert_frame_equal(reopened.read("daily_payments_v2", params, no_database), corrected)
+            for name in ("daily_payments_v2-other", "subscription_movements"):
+                pd.testing.assert_frame_equal(reopened.read(name, day, no_database), old)
+
+    def test_ranges_loaded_in_one_backfill_share_version(self):
+        periods = [{"starts": [date(2026, 6, i)], "ends": [date(2026, 6, i + 1)]} for i in (1, 2)]
+        with TemporaryDirectory() as folder:
+            cache = AggregateCache(Path(folder))
+            for number in (1, 2):
+                refresh = AggregateCache(cache.directory, refresh=True)
+                for params in periods:
+                    refresh.read("churn_cohorts", params, lambda: pd.DataFrame({"active": [number]}))
+                for params in periods:
+                    rows = cache.read("churn_cohorts", params, lambda: self.fail("Диапазон потерян"))
+                    self.assertEqual(rows.at[0, "active"], number)
+
 
 class BackfillTests(unittest.TestCase):
+    def test_manual_report_after_threshold_change_restores_incidents(self):
+        first = date(2026, 3, 2)
+        days = pd.date_range("2025-12-01", "2026-03-02")
+        daily = pd.DataFrame({
+            "payments_complete": True, "payment_quality": "ok", "payments_count": 1,
+            "total_revenue": 100.0, "ended_subs": 10, "ended_subscriptions": 10,
+            "active_subs_eod": 1000, "subscription_quality": "reconciled",
+            "new_subscriptions": 10, "new_paying_clients": 1,
+            "failed_attempts": 0, "completed_attempts": 1,
+        }, index=days)
+        daily.loc["2026-03-01":, "total_revenue"] = [118.0, 125.0]
+        daily["average_payment"] = daily["revenue"] = daily["total_revenue"]
+        channels = daily[["payments_count", "total_revenue"]].assign(day=days, channel="organic")
+        key = "PRIME_ALERT_AVERAGE_PAYMENT_PCT"
+        with (
+            patch.object(report, "load_daily", return_value=(daily, pd.DataFrame())),
+            patch.object(report, "load_payment_channels", return_value=channels),
+            patch.object(report, "load_churn_cohorts", return_value={}),
+            patch.object(report, "load_cbr_rate", return_value=None),
+            patch.object(report, "load_imoex", return_value=None),
+            patch.object(report.log, "warning"),
+            patch.dict(os.environ),
+        ):
+            # При 15% инцидент начинается 1 марта, при 20% только 2 марта.
+            for old, new, expected in [("20", "15", [1, 0]), ("15", "20", [0, 1])]:
+                with self.subTest(threshold=new), TemporaryDirectory() as folder:
+                    path = Path(folder) / "reports.sqlite3"
+                    os.environ[key] = old
+                    replay.run_next_day(first, path, enqueue_delivery=True)
+                    os.environ[key] = new
+                    replay.save_day(report.build_day(first), path)
+                    self.assertEqual(replay.run_next_day(first, path)[0], date(2026, 3, 3))
+                    self.assertEqual([len(r["new_alerts"]) for r in replay.saved_reports(path)], expected)
+                    self.assertEqual(replay.pending_deliveries(path), [first.isoformat()])
+
+    def test_manual_report_only_invalidates_processed_dates(self):
+        first = date(2026, 6, 2)
+        with (
+            TemporaryDirectory() as folder,
+            patch.object(replay, "format_report", return_value="OK"),
+            patch.object(replay, "iter_reports", return_value=iter([({"report_date": first}, {"revenue"})])),
+        ):
+            path = Path(folder) / "reports.sqlite3"
+            replay.run_next_day(first, path, run_day="2026-12-19")
+            replay.save_day({"report_date": date(2026, 6, 3)}, path)
+            with closing(sqlite3.connect(path)) as conn:
+                query = "SELECT last_date, incidents FROM replay_state"
+                self.assertEqual(conn.execute(query).fetchone(), (first.isoformat(), '["revenue"]'))
+                replay.save_day({"report_date": date(2026, 6, 1)}, path)
+                self.assertEqual(conn.execute(query).fetchone(), (first.isoformat(), "null"))
+            self.assertIsNone(replay.run_next_day(first, path, run_day="2026-12-19"))
+
     def test_corrected_history_reopens_alert_without_advancing_replay(self):
         first = date(2026, 6, 1)
         second = date(2026, 6, 2)

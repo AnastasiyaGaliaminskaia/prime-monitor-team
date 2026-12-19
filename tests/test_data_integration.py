@@ -11,10 +11,13 @@ import pandas as pd
 from prime import analytics_data, checks, data, report
 from prime.aggregate_cache import AggregateCache
 from prime.alerts import detect_anomalies
+from prime.factors import three_factor_revenue
+from prime.metrics import period_metrics
 
 
 def payment_days():
-    days = pd.date_range("2026-06-14", "2026-08-22")
+    # Отчёт на 23 августа запрашивает 10 недель истории до 22 августа включительно.
+    days = pd.date_range("2026-06-13", "2026-08-22")
     return pd.DataFrame({
         "day": days, "payment_rows": 100, "payment_hours": 24, "has_sessions": True,
         "bad_amounts": 0, "payments_count": 100, "total_revenue": 30000.0,
@@ -64,7 +67,7 @@ class DataIntegrationTests(unittest.TestCase):
         payments = payment_days()
         payments.loc[payments.index[-1], "total_revenue"] = 0
         with patch.object(data, "fetch_daily_payments", return_value=payments):
-            daily, _ = analytics_data.load_daily(date(2026, 6, 14), date(2026, 8, 23))
+            daily, _ = analytics_data.load_daily(date(2026, 6, 13), date(2026, 8, 23))
         row = daily.iloc[-1]
         self.assertEqual(row["payment_quality"], "invalid_payment_totals")
         self.assertTrue(pd.isna(row["revenue"]))
@@ -95,6 +98,37 @@ class DataIntegrationTests(unittest.TestCase):
         self.assertTrue(checks.check_sessions_not_zero(day, pd.DataFrame({"sessions_count": [1]})))
         missing = pd.Series({"payment_quality": pd.NA, "subscription_quality": pd.NA})
         self.assertFalse(any(item["ok"] for item in report.day_checks(missing)))
+
+    def test_missing_movements_do_not_silently_change_later_snapshots(self):
+        payments = payment_days().tail(14)
+        days = payments["day"].tolist()
+        movements = pd.DataFrame({
+            "day": days, "starts": 12, "ended_subs": 10,
+            "active_at_start": 1000, "source_has_endings": True,
+        })
+        channels = movements[["day", "ended_subs"]].assign(channel="organic")
+        start = days[0].date()
+        end = date(2026, 8, 23)
+        with (
+            patch.object(data, "fetch_daily_payments", return_value=payments),
+            patch.object(data, "fetch_subscription_movements", side_effect=[movements.drop(10), movements]),
+            patch.object(data, "fetch_subscription_endings_by_channel", return_value=channels),
+        ):
+            daily, _ = analytics_data.load_daily(start, end, subscriptions=True)
+            restored, _ = analytics_data.load_daily(start, end, subscriptions=True)
+        self.assertEqual(daily.at[days[9], "active_subs_eod"], 1020)
+        self.assertTrue(daily.loc[days[10]:, "active_subs_eod"].isna().all())
+        self.assertEqual(restored.at[days[-1], "active_subs_eod"], 1028)
+        last = days[-1].date()
+        metrics = period_metrics(daily, last, end, churn_cohort=(1000, 10))
+        self.assertIsNone(metrics["active_subscriptions"])
+        self.assertEqual(metrics["issues"], {"active_subscriptions": {last: "missing_active_snapshot"}})
+        self.assertEqual(metrics["ended_subscriptions"], 10)
+        self.assertEqual(metrics["revenue"], 30000)
+        failed = [item["name"] for item in report.day_checks(daily.iloc[-1]) if not item["ok"]]
+        self.assertEqual(failed, ["Остаток активных подписок"])
+        self.assertTrue(three_factor_revenue(daily, end)["issues"])
+        self.assertFalse(three_factor_revenue(restored, end)["issues"])
 
     def test_missing_endings_differ_from_channel_mismatch(self):
         movements = pd.DataFrame({"source_has_endings": [False, True, True], "ended_subs": [0, 7, 7]})
