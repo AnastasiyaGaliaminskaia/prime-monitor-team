@@ -183,7 +183,7 @@ def event_list(report, period):
     day = date.fromisoformat(report["day"])
     start = (day - 6 * DAY).isoformat() if period == "week" else report["day"]
     events = [event for event in report["events"]
-              if event["last_date"] >= start and event["date"] <= report["day"]]
+              if event.get("period_end", event["last_date"]) >= start and event["date"] <= report["day"]]
     dates = label(start) if period == "day" else f"{label(start)} – {label(day)}"
     lines = ["<b>Аномалии и события качества</b>", f"{dates} (UTC)"]
     if report["mode"] == "demo":
@@ -196,7 +196,7 @@ def event_list(report, period):
     if len(events) > 5:
         lines.append(f"Показаны 5 последних событий из {len(events)}.")
     for event in reversed(events[-5:]):
-        first, last = max(event["date"], start), min(event["last_date"], report["day"])
+        first, last = max(event["date"], start), min(event.get("period_end", event["last_date"]), report["day"])
         dates = label(first) if first == last else f"{label(first)} – {label(last)}"
         lines.extend(("", f"{dates} / <b>{escape(event['title'])}</b>",
                       escape(event["detail"]), escape(event["action"])))

@@ -77,6 +77,67 @@ class PresentationTests(unittest.TestCase):
         self.assertEqual(view["events"][0]["date"], "2026-08-23")
         self.assertIn("Инцидент продолжается", view["events"][0]["detail"])
         self.assertEqual(view["new_alerts"], [])
+        self.assertIsNone(view["events"][0]["opened_on"])
+        self.assertIn("Дата открытия неизвестна", view["events"][0]["detail"])
+
+    def test_incident_missing_data_continues_then_closes_and_can_reopen(self):
+        metric = "ended_subscriptions"
+        rows = []
+        for offset, status in enumerate(("anomaly", "missing_data", "anomaly", "normal", "anomaly")):
+            row = report_row(date(2026, 8, 23 + offset))
+            assessment = {"status": status}
+            if status == "anomaly":
+                assessment.update(observed=13967 if offset == 0 else 14215, expected=246.5)
+            row["alert_assessments"] = {metric: assessment}
+            if offset in (0, 4):
+                row["new_alerts"] = [{"metric": metric, **assessment, "channel": "partner_telecom",
+                                      "channel_count": 13463 if offset == 0 else 10000}]
+            rows.append(replay._jsonable(row))
+        views = [_render(rows, date(2026, 8, 22 + offset), "database") for offset in range(5)]
+        self.assertEqual([len(view["new_alerts"]) for view in views], [1, 0, 0, 0, 1])
+        unchecked = views[1]["events"][0]
+        self.assertEqual(unchecked["status"], "unverified")
+        self.assertEqual(unchecked["last_date"], "2026-08-22")
+        self.assertIn("23.08.2026", unchecked["detail"])
+        self.assertIn("не проверено", bot.event_list(views[1], "day"))
+        continued = views[2]["events"][0]
+        self.assertEqual(len(views[2]["events"]), 1)
+        self.assertEqual(continued["id"], views[0]["new_alerts"][0]["id"])
+        self.assertEqual(continued["unverified_dates"], ["2026-08-23"])
+        self.assertEqual(continued["latest_observation"]["observed"], 14215)
+        self.assertEqual(continued["opening_channel"], {"name": "partner_telecom", "count": 13463})
+        self.assertIn("246,5", continued["detail"])
+        self.assertIn("при открытии 22.08.2026", bot.event_list(views[2], "day"))
+        closed = views[3]["events"][0]
+        self.assertEqual(closed["status"], "closed")
+        self.assertEqual(closed["closed_on"], "2026-08-25")
+        self.assertEqual(closed["last_date"], "2026-08-24")
+        self.assertIn("Инцидент завершён", bot.event_list(views[3], "week"))
+        self.assertNotIn("Инцидент продолжается", bot.event_list(views[3], "week"))
+        self.assertEqual(len(views[4]["events"]), 2)
+        self.assertNotEqual(views[4]["new_alerts"][0]["id"], continued["id"])
+
+    def test_sparse_history_and_insufficient_history_do_not_forge_openings(self):
+        metric = "ended_subscriptions"
+        rows = []
+        for offset, status in ((0, "anomaly"), (2, "insufficient_history"), (3, "anomaly")):
+            row = report_row(date(2026, 8, 23 + offset))
+            row["alert_assessments"] = {metric: {"status": status, "observed": 14000, "expected": 245}}
+            rows.append(replay._jsonable(row))
+        view = _render(rows, None, "database")
+        self.assertEqual(len(view["events"]), 1)
+        event = view["events"][0]
+        self.assertIsNone(event["opened_on"])
+        self.assertEqual(event["unverified_dates"], ["2026-08-23", "2026-08-24"])
+        self.assertEqual(view["new_alerts"], [])
+
+    def test_demo_history_closes_incident_on_normal_day(self):
+        view = load_data_day("2026-08-24", mode="demo")
+        self.assertEqual(view["status"], "normal")
+        self.assertEqual(view["events"][0]["status"], "closed")
+        self.assertIn("Инцидент завершён", bot.event_list(view, "week"))
+        self.assertNotIn("Инцидент продолжается", bot.event_list(view, "week"))
+        self.assertEqual(view["new_alerts"], [])
 
     def test_recovered_quality_check_is_removed_and_can_fail_again(self):
         rows = []

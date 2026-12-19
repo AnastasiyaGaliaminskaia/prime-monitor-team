@@ -101,7 +101,7 @@ function fillEvents() {
   const weekly = cardPeriod === "week";
   const first = all ? report.data_bounds.min : weekly ? report.week_checks[0].date : last;
   const days = all ? report.history.length : weekly ? 7 : 1;
-  const events = report.events.filter((event) => event.last_date >= first && event.date <= last &&
+  const events = report.events.filter((event) => (event.period_end || event.last_date) >= first && event.date <= last &&
     (filter === "all" || filter === event.type));
   const saved = report.saved_days.filter((day) => day >= first && day <= last).length;
   const coverage = saved < days ? " / отчёты за " + saved + " из " + days + " дней" : "";
