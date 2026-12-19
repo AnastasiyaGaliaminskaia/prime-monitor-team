@@ -278,8 +278,9 @@ uv run prime backfill --start 2026-08-23 --end 2026-08-24
 по истории и сохраняет отчёт и дату просмотра в `out/prime_global.sqlite3`.
 Отчёт виден на дашборде. Позиция рассылки и очередь сообщений сохраняются.
 
-Команда `python -m prime.monitor replay` управляет общей позицией рассылки
-даже без `--send`. Для плановой отправки используются `--scheduled --send`.
+Команда `python -m prime.monitor replay` без `--send` также выполняет ручной
+просмотр и не продвигает позицию рассылки. Для плановой отправки используются
+`--scheduled --send`; именно эту команду вызывает серверный таймер.
 Отчёт, дата обработки, открытые инциденты и запись в очереди сохраняются
 одной транзакцией. История по прежнему клиентскому сегменту остаётся
 в `out/prime.sqlite3`.
@@ -371,7 +372,567 @@ Invoke-WebRequest -Uri 'https://gu-st.ru/content/lending/russian_trusted_root_ca
 Если источник недоступен, ошибка записывается в журнал, а отчёт показывает метрики
 ПРАЙМ и отметку о недоступности внешнего показателя.
 
+## Развёртывание на сервере
+
+Система работает на VPS с Ubuntu 24.04 LTS, Python 3.12, `uv`, `systemd`
+и Nginx. Windows и macOS используются как компьютеры администратора для
+подключения по SSH — команды Linux выполняются непосредственно на VPS и
+одинаковы для обеих ОС. Docker не нужен.
+
+Работающий экземпляр проекта: [Telegram-бот](https://t.me/python_prime_bot)
+и [дашборд](http://46.8.179.74/). Бот и веб работают постоянно, а отдельная
+задача формирует и отправляет очередной исторический отчёт в 09:00 МСК
+(06:00 UTC). Данные берутся из учебной PostgreSQL. Отчёты и состояние replay
+хранятся в `out/prime_global.sqlite3`, подписки и подтверждения доставки —
+в `data/monitor.sqlite3`. Журнал приложения — `logs/monitor.log`, журнал
+служб — `journalctl`. Nginx принимает HTTP-запросы на порту 80 и проксирует
+их к веб-приложению на `127.0.0.1:8765`.
+
+### 1. Подготовка VPS и SSH
+
+Выберите VPS с Ubuntu 24.04 LTS и запасом дискового пространства (рекомендуем
+от 10 ГБ диска). При первом развёртывании на тарифе с 5 ГБ диска не хватило
+места для установки Python-библиотек; переход на VPS с большим диском
+решил проблему. Для работы нужны SSH-клиент, доступ к учебной базе и токен
+Telegram-бота, созданного через @BotFather.
+
+На компьютере администратора создайте отдельную пару SSH-ключей, если она
+ещё не создана. Не перезаписывайте существующий ключ.
+
+**Windows (PowerShell):**
+
+```powershell
+ssh-keygen -t ed25519 -f "$env:USERPROFILE\.ssh\prime-deploy"
+Get-Content "$env:USERPROFILE\.ssh\prime-deploy.pub"
+```
+
+**macOS (Terminal):**
+
+```bash
+mkdir -p ~/.ssh
+chmod 700 ~/.ssh
+ssh-keygen -t ed25519 -f ~/.ssh/prime-deploy
+cat ~/.ssh/prime-deploy.pub
+```
+
+Закрытый ключ `prime-deploy` остаётся на компьютере, на VPS переносится
+только открытый ключ `.pub`.
+
+Войдите в консоль нового VPS из панели провайдера под `root`. Установите
+пакеты, создайте отдельного пользователя и настройте его SSH-доступ:
+
+```bash
+apt-get update
+apt-get install -y git curl ca-certificates openssh-server nginx nano
+adduser --disabled-password --gecos "" prime-deploy
+install -d -m 700 -o prime-deploy -g prime-deploy /home/prime-deploy/.ssh
+nano /home/prime-deploy/.ssh/authorized_keys
+```
+
+В `authorized_keys` вставьте строку публичного ключа с компьютера, сохраните
+файл (`Ctrl+O`, Enter, `Ctrl+X`) и выполните под `root`:
+
+```bash
+chown prime-deploy:prime-deploy /home/prime-deploy/.ssh/authorized_keys
+chmod 600 /home/prime-deploy/.ssh/authorized_keys
+systemctl enable --now ssh nginx
+loginctl enable-linger prime-deploy
+mkdir -p /var/log/journal
+systemd-tmpfiles --create --prefix /var/log/journal
+journalctl --flush
+ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub
+```
+
+`enable-linger` позволяет пользовательским службам работать после выхода
+из SSH и автоматически запускаться при загрузке VPS. Каталог `/var/log/journal`
+нужен для сохранения системного журнала между перезагрузками. В панели VPS
+разрешите входящие TCP-порты 22 (SSH) и 80 (HTTP). Порт 8765 наружу не открывайте.
+При первом подключении по SSH сверьте отпечаток ключа сервера с отпечатком,
+полученным последней командой в консоли провайдера.
+
+**Подключение с Windows:**
+
+```powershell
+$key = "$env:USERPROFILE\.ssh\prime-deploy"
+$vps = "prime-deploy@46.8.179.74"
+ssh -i $key $vps
+```
+
+**Подключение с macOS:**
+
+```bash
+key="$HOME/.ssh/prime-deploy"
+vps="prime-deploy@46.8.179.74"
+ssh -i "$key" "$vps"
+```
+
+В примерах указан IP действующего учебного VPS; при собственном
+развёртывании подставьте IP своего сервера. Далее команды выполняются
+под пользователем `prime-deploy`, если явно не указан `root`.
+
+### 2. Получение кода и установка зависимостей
+
+На сервере установите `uv` и получите основной код проекта:
+
+```bash
+curl -LsSf https://astral.sh/uv/install.sh | sh
+export PATH="$HOME/.local/bin:$PATH"
+git clone https://github.com/AnastasiyaGaliaminskaia/prime-monitor-team.git ~/prime-monitor-team
+cd ~/prime-monitor-team
+df -h /
+uv sync --locked --no-dev
+```
+
+Файл `.python-version` задаёт Python 3.12. `uv sync --locked` устанавливает
+зависимости по `uv.lock`, не пересчитывая зафиксированные версии. Исполняемый
+файл Python должен находиться в `.venv/bin/python`: именно его используют
+службы `systemd`.
+
+**Альтернатива: передача архива с компьютера.** Если VPS не может клонировать
+репозиторий, передайте архив отслеживаемых Git файлов. Этот способ использован
+при фактическом развёртывании. Выполните в локальной папке репозитория после
+настройки переменных `key` и `vps` из пункта 1:
+
+Windows (PowerShell):
+
+```powershell
+git fetch origin main
+git archive --format=tar.gz -o ../prime-release.tar.gz origin/main
+ssh -i $key $vps 'install -d -m 700 ~/prime-monitor-team'
+scp -i $key ../prime-release.tar.gz "${vps}:~/prime-release.tar.gz"
+ssh -i $key $vps
+```
+
+macOS (Terminal):
+
+```bash
+git fetch origin main
+git archive --format=tar.gz -o ../prime-release.tar.gz origin/main
+ssh -i "$key" "$vps" 'install -d -m 700 ~/prime-monitor-team'
+scp -i "$key" ../prime-release.tar.gz "${vps}:~/prime-release.tar.gz"
+ssh -i "$key" "$vps"
+```
+
+На VPS (для **первичной** установки, когда каталог проекта ещё пуст):
+
+```bash
+cd ~/prime-monitor-team
+tar -xzf ~/prime-release.tar.gz
+~/.local/bin/uv sync --locked --no-dev
+```
+
+`git archive` не включает незакоммиченный `.env`, SQLite, кэши и журналы.
+Не отправляйте весь рабочий каталог вместе с секретами. Для последующих
+обновлений архива используйте пункт 6, а не первичную установку.
+
+При ограниченном диске можно установить только библиотеки для работающих
+служб, без JupyterLab и средств построения графиков в ноутбуках. На текущем
+VPS использован этот вариант с версиями основных библиотек из `uv.lock`:
+
+```bash
+cd ~/prime-monitor-team
+~/.local/bin/uv venv --python 3.12
+~/.local/bin/uv pip install --no-cache 'pandas==3.0.5' 'pyarrow==26.0.1' \
+  'psycopg[binary]==3.3.5' 'python-dotenv==1.2.3' \
+  'requests==2.34.2' 'sqlalchemy==2.0.52'
+printf '%s\n' "$PWD/src" > .venv/lib/python3.12/site-packages/prime-local.pth
+```
+
+После такой установки запускайте команды непосредственно через
+`.venv/bin/python -m prime.cli` или `.venv/bin/python -m prime.monitor`:
+`uv run` может выполнить полную синхронизацию проекта. Для воспроизведения
+ноутбуков и полного набора зависимостей предпочтителен `uv sync --locked`.
+
+### 3. Конфигурация и первый отчёт
+
+На чистом сервере создайте файл настроек и заполните его:
+
+```bash
+cd ~/prime-monitor-team
+umask 077
+cp .env.example .env
+chmod 600 .env
+nano .env
+```
+
+В `.env` укажите `PRIME_DSN` (строка подключения из `/db` бота курса),
+`TELEGRAM_BOT_TOKEN` (токен вашего бота), `PRIME_SCHEMA=prime`. Параметр
+`PRIME_REPLAY_START` задаёт первую дату **отчёта**, а не день данных.
+Историю выбирайте с запасом до дня защиты: например, `2026-08-10`, если
+нужно больше двух недель ежедневных запусков. Последняя доступная дата
+отчёта — 31.08.2026. Смена `PRIME_REPLAY_START` на уже работавшем сервере
+не перемещает сохранённую позицию `replay`.
+
+Проверка подключения и формирование первого отчёта:
+
+```bash
+.venv/bin/python -m prime.monitor doctor --day 2026-08-22
+.venv/bin/python -m prime.monitor report --date 2026-06-10
+```
+
+Убедитесь, что PostgreSQL и Telegram доступны и обычный отчёт успешно
+рассчитан. Не включайте расписание до проверки пароля и токена. Если
+дополнительный рыночный источник недоступен, отчёт показывает предупреждение
+об этом, а бизнес-метрики продолжает рассчитывать. При ошибке проверки TLS
+ISS можно установить официальный CA-сертификат, указанный выше в разделе
+«Внешние данные», только для запросов к Мосбирже. На Linux (в корне проекта):
+
+```bash
+mkdir -p data
+curl -fL 'https://gu-st.ru/content/lending/russian_trusted_root_ca_pem.crt' -o data/moex-ca.pem
+.venv/bin/python -m prime.monitor doctor --day 2026-08-22
+```
+
+Это не гарантирует доступность ISS при сетевых сбоях; нельзя отключать
+TLS-проверку. Для первичного заполнения
+дашборда можно сохранить исторические отчёты без отправки:
+
+```bash
+.venv/bin/python -m prime.monitor sync --start 2026-08-16 --end 2026-08-30
+```
+
+Здесь `sync` принимает дни данных включительно, а `report --date` и
+`backfill --start/--end` — даты отчётов. Отчёт на 23 августа содержит данные
+за 22 августа UTC; `/report 2026-08-23` в Telegram и дата 23 августа в вебе
+показывают именно данные за 23 августа. Ручной отчёт и `backfill` без
+`--send` не сдвигают позицию рассылки.
+
+### 4. Telegram, автоматический запуск и уведомление об ошибке
+
+Перед запуском остановите другие экземпляры бота с тем же токеном в том
+числе на своём компьютере. Иначе они будут конкурировать за `getUpdates`.
+Установите четыре пользовательские службы и таймер из `deploy/systemd/`:
+
+```bash
+mkdir -p ~/.config/systemd/user
+install -m 644 deploy/systemd/* ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now prime-bot.service prime-web.service
+```
+
+| Файл | Назначение |
+|---|---|
+| `prime-bot.service` | Постоянный Telegram-бот, флаг `--no-schedule` исключает второй планировщик |
+| `prime-web.service` | Веб-приложение на 127.0.0.1:8765 |
+| `prime-replay.service` | Одна обработка исторической даты и отправка: `replay --scheduled --send` |
+| `prime-replay.timer` | Запуск каждый день в 09:00 по Москве; `Persistent=true` учитывает пропущенный запуск после выключения |
+| `prime-failure.service` | При ненулевом коде `prime-replay.service` (`OnFailure`) отправляет служебное сообщение оператору |
+
+В Telegram откройте бота, выполните `/start`, затем `/subscribe`. Проверьте
+сводку, кнопки периодов и разделов. После подписки оператора (пока он
+единственный подписчик) можно узнать ID его чата на сервере:
+
+```bash
+.venv/bin/python -c 'from prime.bot import configured_bot, subscribed_chats; print(subscribed_chats(configured_bot()))'
+```
+
+Укажите ID оператора в `PRIME_ADMIN_CHAT_ID` в серверном `.env` через `nano`.
+Если подписчиков несколько, выберите собственный чат; ID и токен не
+публикуйте. Убедитесь, что `.env` по-прежнему имеет права `600`.
+
+Первый запуск и включение расписания:
+
+```bash
+systemctl --user start prime-replay.service
+systemctl --user enable --now prime-replay.timer
+systemctl --user list-timers --all prime-replay.timer --no-pager
+journalctl --user -u prime-replay.service -n 40 --utc --no-pager
+```
+
+Сводка и отдельный алёрт при наличии события поступают подписанным чатам.
+Повторите `systemctl --user start prime-replay.service` в те же сутки МСК:
+новая дата не обрабатывается повторно, уже подтверждённые доставки
+пропускаются. Если расчёт не дошёл до фиксации результата, следующая
+попытка берёт необработанную дату. Если результат уже записан, но Telegram
+временно недоступен, отчёт остаётся в очереди; повторная отправка пропускает
+сообщения, которые уже отмечены успешно доставленными. Отсутствие получателей
+не продвигает дату. При недоступном Telegram сам служебный алёрт тоже может
+не дойти, поэтому журнал остаётся основным источником диагностики.
+
+Проверить канал уведомления (это тестовое сообщение об ошибке, не реальная
+ошибка расчёта):
+
+```bash
+systemctl --user start prime-failure.service
+journalctl --user -u prime-failure.service -n 10 --no-pager
+```
+
+### 5. Публичный веб-дашборд
+
+Приложение слушает только `127.0.0.1:8765`. Под `root` в консоли VPS
+создайте `/etc/nginx/sites-available/prime-monitor`, заменив IP при
+развёртывании на другом сервере:
+
+```nginx
+server {
+    listen 80;
+    server_name 46.8.179.74;
+
+    location / {
+        proxy_pass http://127.0.0.1:8765;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+    }
+}
+```
+
+```bash
+ln -sfn /etc/nginx/sites-available/prime-monitor /etc/nginx/sites-enabled/prime-monitor
+nginx -t && systemctl reload nginx
+```
+
+Под `prime-deploy` проверьте, что приложение отвечает:
+
+```bash
+curl -fsS http://127.0.0.1:8765/report.json
+systemctl --user status prime-web.service --no-pager
+```
+
+На компьютере (Windows или macOS) и телефоне откройте
+`http://46.8.179.74/`. Дашборд показывает общие агрегаты из SQLite, не
+передаёт в браузер учётные данные. Для HTTPS требуется домен и действующий
+TLS-сертификат (или сертификат, подходящий для IP); по текущему адресу
+используется HTTP, а не `https://`. Интерфейс публичный, на нём нет формы
+авторизации; не размещайте в нём персональные данные или секреты.
+
+### 6. Обновление проекта без потери истории
+
+Сначала проверьте новую версию на компьютере и на VPS **в отдельной временной
+папке**, без подмены рабочих SQLite и без отправки сообщений. Для архивного
+развёртывания предварительно передайте новый архив с Windows или macOS,
+как описано в пункте 2. Для Git-развёртывания сохраните проверяемый коммит:
+
+```bash
+cd ~/prime-monitor-team
+umask 077
+stage=$(mktemp -d "$HOME/prime-release-XXXXXX")
+```
+
+При Git-развёртывании выполните:
+
+```bash
+git fetch origin main
+candidate=$(git rev-parse origin/main)
+git archive "$candidate" | tar -xf - -C "$stage"
+```
+
+При архивном развёртывании вместо команд Git выполните:
+
+```bash
+tar -xzf ~/prime-release.tar.gz -C "$stage"
+```
+
+Не меняя рабочий каталог, запустите SQL-тесты новой версии. Если зависимости
+не изменились, используйте уже установленный Python; иначе создайте окружение
+в каталоге проверяемой версии. Вложенная оболочка ограничивает действие
+переменных окружения только проверкой и удаляет временную копию `.env`.
+
+```bash
+(
+    set -e
+    project="$PWD"
+    check=$(mktemp -d "$HOME/prime-check-XXXXXX")
+    cp .env "$check/.env"
+    chmod 600 "$check/.env"
+    trap 'rm -f -- "$check/.env"' EXIT
+    python="$project/.venv/bin/python"
+    if ! cmp -s pyproject.toml "$stage/pyproject.toml" || ! cmp -s uv.lock "$stage/uv.lock"; then
+        (cd "$stage" && ~/.local/bin/uv sync --locked --no-dev)
+        python="$stage/.venv/bin/python"
+    fi
+    cd "$check"
+    export PYTHONPATH="$stage/src" PRIME_SOURCE=database
+    PRIME_TEST_DB=1 "$python" -m unittest discover -s "$stage/tests" -p test_analytics_reference.py -v
+)
+```
+
+Оба интеграционных теста должны пройти. Если проверка неуспешна, не заменяйте
+рабочий код. После успеха продолжайте в этом же SSH-сеансе, поскольку ниже
+используются переменные `stage` и, для Git, `candidate`.
+
+Подключитесь к серверу как в пункте 1. Остановите таймер, дождитесь окончания
+уже запущенной обработки даты, остановите бот и веб и создайте закрытую
+резервную копию. Последовательность важна: приложения не должны изменять
+SQLite во время копирования.
+
+```bash
+cd ~/prime-monitor-team
+systemctl --user stop prime-replay.timer
+while :; do
+    state=$(systemctl --user is-active prime-replay.service || true)
+    case "$state" in active|activating|deactivating|reloading) sleep 2;; *) break;; esac
+done
+systemctl --user stop prime-bot.service prime-web.service
+umask 077
+backup=$(mktemp -d "$HOME/prime-before-update-XXXXXX")
+tar -czf "$backup/state.tar.gz" .env out data logs
+tar -czf "$backup/code.tar.gz" src deploy scripts tests notebooks pyproject.toml uv.lock .python-version
+sha256sum out/prime_global.sqlite3 data/monitor.sqlite3 .env > "$backup/state.sha256"
+journalctl --user -u prime-replay.service --utc --no-pager > "$backup/replay-journal.txt"
+if [ -d .git ]; then git rev-parse HEAD > "$backup/git-revision"; fi
+printf 'Backup: %s\n' "$backup"
+```
+
+Убедитесь, что обе резервные копии успешно созданы. Они содержат секреты
+и остаются на VPS, не в Git. Затем выберите **один** способ получения
+новой версии.
+
+При Git-развёртывании (рабочая копия должна быть чистой и находиться на
+`main`) примените ровно тот коммит, который был проверен выше:
+
+```bash
+git merge --ff-only "$candidate"
+```
+
+Такой `fetch` + `merge --ff-only` соответствует `git pull --ff-only`, но
+не позволяет случайно установить более свежий, непроверенный коммит.
+
+При архивном развёртывании замените исходные каталоги подготовленной
+версией из `stage`, не трогая состояние приложения:
+
+```bash
+for d in src deploy scripts tests notebooks; do
+    mv "$d" "$backup/$d"
+    cp -a "$stage/$d" "$d"
+done
+find "$stage" -maxdepth 1 -type f -exec cp -p {} . \;
+```
+
+Архив должен быть создан именно `git archive` из проверенного коммита: в нём
+нет `.env`, `out/`, `data/` или журналов. Новая версия не должна заменять
+`.venv` вручную. Если изменились `uv.lock` или `pyproject.toml`, выполните
+`~/.local/bin/uv sync --locked --no-dev`; при неизменных зависимостях достаточно
+использовать прежнее окружение. При изменении SQL-методики безопасно
+переместите старый кэш агрегатов в резервную папку, не удаляя SQLite:
+
+```bash
+if [ -d data/analytics_global_v1 ]; then
+    mv data/analytics_global_v1 "$backup/analytics-cache"
+fi
+```
+
+Проверьте синтаксис Python, сохранность обеих баз и конфигурации **до**
+возобновления работы служб:
+
+```bash
+.venv/bin/python -m compileall -q src/prime
+sha256sum -c "$backup/state.sha256"
+install -m 644 deploy/systemd/* ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user start prime-bot.service prime-web.service
+```
+
+Статус `active` не означает, что веб уже открыл сокет: дождитесь ответа HTTP.
+
+```bash
+for i in $(seq 1 30); do
+    if curl -fsS --max-time 3 http://127.0.0.1:8765/report.json -o /dev/null; then
+        break
+    fi
+    sleep 2
+done
+curl -fsS --max-time 10 http://127.0.0.1:8765/report.json -o /dev/null
+```
+
+Если последняя команда успешна, возобновите таймер и проверьте состояние:
+
+```bash
+systemctl --user start prime-replay.timer
+systemctl --user is-active prime-bot.service prime-web.service prime-replay.timer
+systemctl --user list-timers --all prime-replay.timer --no-pager
+.venv/bin/python -m prime.monitor doctor --day 2026-08-22
+```
+
+Если обновлённый код не работает, не сбрасывайте рабочую базу. Для отката
+остановите таймер, дождитесь окончания обработки даты как в начале пункта 6
+и остановите службы. Для архивного развёртывания верните старые исходники
+из ранее созданного архива `code.tar.gz` (переменная `backup` указывает на
+папку нужной резервной копии):
+
+```bash
+systemctl --user stop prime-replay.timer
+while :; do
+    state=$(systemctl --user is-active prime-replay.service || true)
+    case "$state" in active|activating|deactivating|reloading) sleep 2;; *) break;; esac
+done
+systemctl --user stop prime-bot.service prime-web.service
+for d in src deploy scripts tests notebooks; do
+    if [ -e "$d" ]; then mv "$d" "$backup/failed-$d"; fi
+done
+tar -xzf "$backup/code.tar.gz"
+```
+
+Для Git-копии вместо переноса каталогов и распаковки верните прежний коммит
+командой `git switch --detach "$(cat "$backup/git-revision")"`. После отката
+при необходимости синхронизируйте прежние зависимости по `uv.lock`, установите
+службы из восстановленного `deploy/systemd/`, выполните `daemon-reload`
+и запустите бот, веб и таймер по инструкции выше. SQLite из копии восстанавливайте
+только при повреждении: обычный откат кода не должен уничтожать новые
+подтверждённые доставки. При успешном обновлении и изменении методики можно
+пересчитать сохранённые отчёты (для текущего VPS):
+
+```bash
+.venv/bin/python -m prime.monitor backfill --start 2026-08-17 --end 2026-08-31
+```
+
+`backfill` сохраняет пересчитанные отчёты без рассылки, не меняет дату
+последней автоматической обработки и не удаляет историю доставок. Системный
+журнал при обновлении кода и пересчёте не очищается.
+
+### 7. Проверка автономности и журнал для защиты
+
+После первоначальной настройки проверьте автозапуск после перезагрузки:
+в консоли VPS под `root` выполните `reboot`, снова подключитесь под
+`prime-deploy` через SSH. Все следующие команды должны выполняться без `sudo`,
+так как службы установлены для пользователя, а не для `root`.
+
+```bash
+loginctl show-user "$USER" -p Linger
+systemctl --user is-enabled prime-bot.service prime-web.service prime-replay.timer
+systemctl --user is-active prime-bot.service prime-web.service prime-replay.timer
+systemctl --user list-timers --all prime-replay.timer --no-pager
+journalctl --user -u prime-replay.service --since '7 days ago' --utc --no-pager
+journalctl --user -u prime-failure.service --since '7 days ago' --utc --no-pager
+tail -n 60 ~/prime-monitor-team/logs/monitor.log
+```
+
+Для защиты можно выгрузить журнал в отдельный закрытый файл на VPS, не
+очищая исходный журнал:
+
+```bash
+umask 077
+journalctl --user -u prime-replay.service --since '2026-12-11' --utc --no-pager > ~/prime-replay-journal.log
+```
+
+Выгрузить файл на компьютер (предварительно проверьте, что в нём нет секретов):
+
+Windows:
+
+```powershell
+scp -i $key "${vps}:~/prime-replay-journal.log" .
+```
+
+macOS:
+
+```bash
+scp -i "$key" "${vps}:~/prime-replay-journal.log" .
+```
+
+**Фактически проверено на 19.12.2026:** VPS запущен 11 декабря, журнал
+подтверждает ручной запуск 11 декабря и восемь плановых запусков 12–19
+декабря в 06:00 UTC. Обработаны отчёты 20–28 августа. Перезагрузка VPS
+18 декабря не нарушила автозапуск: на следующее утро таймер сработал сам.
+Тестовое сообщение через `prime-failure.service` было доставлено оператору
+18 декабря.
+
+**Ограничение текущего развёртывания:** история данных конечна. При позиции
+28.08.2026 на 19 декабря последняя дата отчёта будет обработана 22 декабря,
+если не будет пропусков. После этого таймер продолжит запускаться и сообщать,
+что новых отчётов нет. Накопленные отчёты и журнал остаются доступны. На
+действующем VPS не сбрасываем replay ради демонстрации. ISS Мосбиржи на
+действующем VPS возвращает ошибку TLS; курс ЦБ и основные метрики доступны,
+проверку сертификатов не отключаем.
+
 ## Использование ИИ
 
-См. [декларацию проекта](ДЕКЛАРАЦИЯ-ИИ.md) и
-[экзаменационную декларацию](ДЕКЛАРАЦИЯ-ИИ-ЭКЗАМЕН.md).
+См. [декларацию использования ИИ участниками проекта](ДЕКЛАРАЦИЯ-ИИ.md).
