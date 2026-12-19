@@ -5,8 +5,9 @@ from datetime import date, timedelta
 
 import pandas as pd
 
+from . import checks
 from .aggregate_cache import AggregateCache
-from .alerts import LOOKBACK_WEEKS, RULES, alert_details, detect_anomalies, update_incidents
+from .alerts import DEFAULT_THRESHOLDS, LOOKBACK_WEEKS, RULES, alert_details, detect_anomalies, update_incidents
 from .analytics_data import AFTER_LAST_DAY, FIRST_DAY, load_churn_cohorts, load_daily, load_payment_channels
 from .config import load_alert_thresholds
 from .factors import channel_revenue_factors, weekly_revenue_factors
@@ -25,17 +26,20 @@ METRICS = {
     "churn_rate": ("Доля оттока", "percent"),
 }
 REASONS = {
+    **checks.QUALITY_REASONS,
     "no_payments_in_source": "в источнике нет платежей",
+    "no_sessions_in_source": "в источнике нет сессий за сутки",
     "incomplete_coverage": "неполное покрытие платёжного дня",
     "invalid_amount": "некорректная сумма платежа",
-    "no_endings_in_source": "в источнике нет завершений подписок",
-    "reconciliation_failed": "число завершений не сходится с разбивкой по каналам",
-    "missing_daily_payment_data": "нет дневных данных о платежах",
     "missing_daily_subscription_data": "нет дневных данных о подписках",
     "missing_active_snapshot": "нет снимка активных подписок",
+    "invalid_active_snapshot": "отрицательное число активных подписок",
+    "missing_subscription_starts": "нет данных о начале подписок",
     "no_successful_payments": "нет успешных платежей",
     "missing_first_payment_counts": "нет данных о первых успешных платежах",
+    "invalid_first_payment_counts": "число новых плательщиков не согласуется с числом платежей",
     "missing_payment_attempt_counts": "нет данных о попытках списания",
+    "invalid_payment_attempt_counts": "число попыток не согласуется с результатами списаний",
     "no_completed_payment_attempts": "нет завершённых попыток списания",
     "missing_churn_cohort": "нет стартовой когорты подписок",
     "invalid_churn_cohort": "некорректные размеры когорты оттока",
@@ -90,34 +94,8 @@ def _incidents_before(
     return open_incidents
 
 
-
 def day_checks(row: pd.Series) -> list[dict]:
-    """Показать исходные проверки платёжного дня и сверку подписок."""
-    payment_quality = row["payment_quality"]
-    subscription_quality = row["subscription_quality"]
-    checks = [
-        ("Платежи в источнике", "payment_hours", lambda v: v > 0,
-         "Есть данные об оплате.", "Данные об оплате отсутствуют."),
-        ("Покрытие суток", "payment_hours", lambda v: v == 24,
-         "Платежи есть во всех 24 часах UTC.", "Данные о платежах есть за {value} из 24 часов UTC."),
-        ("Записи о сессиях", "has_sessions", bool,
-         "За день есть записи о сессиях.", "За день нет записей о сессиях."),
-        ("Суммы успешных платежей", "bad_amounts", lambda v: v == 0,
-         "Неположительных и пустых сумм нет.", "Некорректных сумм платежей: {value}."),
-    ]
-    clean = pd.notna(payment_quality) and payment_quality == "ok"
-    items = []
-    for name, field, passed, success, failure in checks:
-        value = row.get(field)
-        available = pd.notna(value)
-        ok = passed(value) if available else clean
-        detail = success if ok else failure.format(value=int(value)) if available else "Нет данных для проверки."
-        items.append({"name": name, "ok": bool(ok), "detail": detail})
-    reconciled = bool(pd.notna(subscription_quality) and subscription_quality == "reconciled")
-    items.append({"name": "Завершения подписок", "ok": reconciled,
-                  "detail": "Число завершений сверено по каналам." if reconciled else
-                  REASONS.get(subscription_quality, "Нет результатов сверки числа завершений.")})
-    return items
+    return checks.day_checks(row)
 
 
 def iter_reports(
@@ -125,7 +103,9 @@ def iter_reports(
 ):
     """Считать отчёты по датам включительно, загружая витрину за диапазон один раз."""
     validate_report_range(start, end)
-    first_event_day = start - timedelta(days=1)
+    one_day = timedelta(days=1)
+    week = timedelta(days=7)
+    first_event_day = start - one_day
     # Начинаем с ближайших двух недель и при пропусках смотрим дальше назад.
     evaluation_start = max(FIRST_DAY, first_event_day - timedelta(weeks=2))
     if open_incidents is not None:
@@ -134,14 +114,22 @@ def iter_reports(
     daily, channels = load_daily(load_start, end, subscriptions=True, cache=cache)
     payments_by_channel = load_payment_channels(max(FIRST_DAY, start - timedelta(days=14)), end, cache=cache)
     dates = [start + timedelta(days=i) for i in range((end - start).days + 1)]
-    thresholds = load_alert_thresholds({metric: rule[3] for metric, rule in RULES.items()})
-    periods = list(dict.fromkeys(
-        (period_end - timedelta(days=length), period_end)
-        for report_date in dates
-        for length in (1, 7)
-        for period_end in (report_date, report_date - timedelta(days=length))
-        if period_end - timedelta(days=length) >= FIRST_DAY
-    ))
+    thresholds = load_alert_thresholds(DEFAULT_THRESHOLDS)
+
+    # Для оттока нужны стартовые когорты текущего и предыдущего периодов.
+    periods = []
+    for report_date in dates:
+        day = report_date - one_day
+        week_start = report_date - week
+        windows = [
+            (day, report_date),
+            (day - one_day, day),
+            (week_start, report_date),
+            (week_start - week, week_start),
+        ]
+        for period_start, period_end in windows:
+            if period_start >= FIRST_DAY:
+                periods.append((period_start, period_end))
     cohorts = load_churn_cohorts(periods, cache=cache)
 
     incidents = (
@@ -155,8 +143,8 @@ def iter_reports(
         return period_metrics(daily, period_start, period_end, churn_cohort=cohorts.get((period_start, period_end)))
 
     for report_date in dates:
-        day = report_date - timedelta(days=1)
-        week_start = report_date - timedelta(days=7)
+        day = report_date - one_day
+        week_start = report_date - week
         assessments = detect_anomalies(daily, day, thresholds)
         incidents, new = update_incidents(assessments, incidents)
         factors = weekly_revenue_factors(daily, report_date)
@@ -167,25 +155,25 @@ def iter_reports(
             "week_start": week_start,
             "day_metrics": period_metrics(daily, day, report_date, churn_cohort=cohorts.get((day, report_date))),
             "week_metrics": period_metrics(daily, week_start, report_date, churn_cohort=cohorts.get((week_start, report_date))),
-            "previous_day_metrics": metrics_for(day - timedelta(days=1), day),
-            "previous_week_metrics": metrics_for(week_start - timedelta(days=7), week_start),
+            "previous_day_metrics": metrics_for(day - one_day, day),
+            "previous_week_metrics": metrics_for(week_start - week, week_start),
             "factors": factors,
             "channel_factors": by_channel,
             "cbr_rate": load_cbr_rate(report_date),
             "imoex": load_imoex(report_date),
             "quality_checks": day_checks(daily.loc[pd.Timestamp(day)]),
             "alert_assessments": assessments,
-            "new_alerts": alert_details(assessments, new, channels.loc[channels["day"].eq(pd.Timestamp(day))]),
+            "new_alerts": alert_details(assessments, new, channels, daily=daily, day=day),
         }
         log.info("Отчёт за %s рассчитан по %d дням витрины", report_date, len(daily))
-        checks = row["quality_checks"]
+        quality_checks = row["quality_checks"]
         log.info("Качество за %s UTC: пройдено %d из %d. Новых бизнес-алёртов: %d",
-                 day, sum(check["ok"] for check in checks), len(checks), len(row["new_alerts"]))
+                 day, sum(check["ok"] for check in quality_checks), len(quality_checks), len(row["new_alerts"]))
         for section in ("day_metrics", "week_metrics", "factors"):
             if row[section]["issues"]:
                 log.warning("Отчёт за %s, %s: %s", report_date, section, row[section]["issues"])
         if by_channel["reason"] == "channel_totals_mismatch":
-            log.warning("Отчёт за %s: итоги по каналам не сходятся с выручкой", report_date)
+            log.warning("Отчёт за %s: некорректные данные каналов или расхождение с общим итогом", report_date)
         yield row, incidents
 
 
@@ -258,7 +246,7 @@ def format_report(row: dict) -> str:
         if reason == "incomplete_windows":
             lines.append("  Недоступно: есть неполное окно.")
         elif reason == "channel_totals_mismatch":
-            lines.append("  Недоступно: итоги по каналам не сходятся с общей выручкой.")
+            lines.append("  Недоступно: некорректные данные каналов или расхождение с общим итогом.")
         else:
             for channel in channel_factors["channels"]:
                 lines.append(f"  {channel['channel']}: {_value(channel['delta'], 'money')}")
@@ -285,6 +273,14 @@ def format_report(row: dict) -> str:
         lines.append(f"  {name}: {_value(observed, kind)}, обычное значение {expected}")
         if "channel" in alert:
             lines.append(f"    Ведущий канал: {alert['channel']} ({alert['channel_count']} завершений)")
+
+    notified = {alert["metric"] for alert in row.get("new_alerts", [])}
+    for metric, assessment in row.get("alert_assessments", {}).items():
+        if assessment["status"] == "anomaly" and metric not in notified:
+            name, kind = ("Завершения подписок", "count") if metric == "ended_subscriptions" else METRICS[metric]
+            observed = int(assessment["observed"]) if kind == "count" else assessment["observed"]
+            lines.append(f"  Аномалия продолжается · {name}: {_value(observed, kind)}, "
+                         f"обычное значение {_value(assessment['expected'], kind)}")
 
     lines.extend(["", "Рыночный контекст"])
     rate = row.get("cbr_rate")

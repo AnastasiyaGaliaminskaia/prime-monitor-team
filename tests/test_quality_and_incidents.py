@@ -15,7 +15,7 @@ import pandas as pd
 
 from prime import cli, replay, report
 from prime.aggregate_cache import AggregateCache
-from prime.alerts import detect_anomalies
+from prime.alerts import detect_anomalies, update_incidents
 from prime.analytics_data import _payment_quality, load_payment_channels
 from prime.metrics import payment_totals
 from prime.presentation import _render
@@ -33,7 +33,7 @@ class DataQualityTests(unittest.TestCase):
         }, index=days)
         daily.loc["2026-03-01":, "total_revenue"] = 32500.0
         daily.loc["2026-04-14":"2026-04-15", "payment_hours"] = 0
-        daily.loc["2026-08-30", "payment_hours"] = 12
+        daily.loc["2026-08-30", "has_sessions"] = False
         daily.loc["2026-08-29":"2026-08-30", "subscription_quality"] = "no_endings_in_source"
         spikes = pd.date_range("2026-08-22", "2026-08-23")
         daily.loc[spikes, "ended_subs"] = 14000
@@ -42,7 +42,11 @@ class DataQualityTests(unittest.TestCase):
         daily["payments_complete"] = daily["payment_quality"].eq("ok")
         daily["revenue"] = daily["total_revenue"]
         daily["average_payment"] = daily["revenue"] / daily["payments_count"]
-        channels = pd.DataFrame({"day": spikes, "channel": "partner_telecom", "ended_subs": 13800})
+        channels = pd.concat([
+            pd.DataFrame({"day": days, "channel": "organic", "ended_subs": 200}),
+            pd.DataFrame({"day": days, "channel": "partner_telecom",
+                          "ended_subs": daily["ended_subs"].to_numpy() - 200}),
+        ], ignore_index=True)
         payments = daily[["total_revenue", "payments_count"]].assign(day=days, channel="organic")
         payments = payments[daily["payments_complete"]].reset_index(drop=True)
 
@@ -73,17 +77,25 @@ class DataQualityTests(unittest.TestCase):
             august = [row for row, _ in report.iter_reports(date(2026, 8, 23), date(2026, 8, 24))]
             self.assertEqual(august[0]["new_alerts"][0]["channel"], "partner_telecom")
             self.assertEqual(august[1]["new_alerts"], [])
+            self.assertIn("Аномалия продолжается", report.format_report(august[1]))
             final_days = [row for row, _ in report.iter_reports(date(2026, 8, 30), date(2026, 8, 31))]
             incomplete = final_days[1]
             self.assertIsNone(incomplete["day_metrics"]["revenue"])
             self.assertEqual(incomplete["alert_assessments"]["revenue"]["status"], "missing_data")
             incomplete_view = _render(replay._jsonable(final_days), date(2026, 8, 30), "database")
             self.assertEqual([event["type"] for event in incomplete_view["new_alerts"]], ["quality"])
-            self.assertIn("Покрытие суток", incomplete_view["new_alerts"][0]["detail"])
+            self.assertIn("Записи о сессиях", incomplete_view["new_alerts"][0]["detail"])
+            self.assertNotIn("Покрытие суток", incomplete_view["new_alerts"][0]["detail"])
+            self.assertEqual(incomplete["day_metrics"]["issues"]["revenue"],
+                             {date(2026, 8, 30): "no_sessions_in_source"})
 
             normal = report.build_day(date(2026, 6, 10))
             self.assertTrue(all(check["ok"] for check in normal["quality_checks"]))
             self.assertEqual(normal["new_alerts"], [])
+
+    def test_missing_check_cannot_be_claimed_as_passed(self):
+        row = pd.Series({"payment_quality": "ok", "subscription_quality": "reconciled"})
+        self.assertEqual([item["ok"] for item in report.day_checks(row)], [False, False, False, False, True])
 
     def test_missing_hours_do_not_look_like_revenue_drop(self):
         days = pd.date_range("2026-06-01", "2026-08-22")
@@ -133,6 +145,34 @@ class AggregateCacheTests(unittest.TestCase):
 
 
 class BackfillTests(unittest.TestCase):
+    def test_corrected_history_reopens_alert_without_advancing_replay(self):
+        first = date(2026, 6, 1)
+        second = date(2026, 6, 2)
+        third = date(2026, 6, 3)
+        for corrected in (first, second):
+            with self.subTest(corrected=corrected), TemporaryDirectory() as folder:
+                path = Path(folder) / "reports.sqlite3"
+                history = {first: "anomaly", second: "missing_data", third: "anomaly"}
+
+                def rows(start, end, *, open_incidents=None, cache=None):
+                    if open_incidents is None:
+                        open_incidents = set()
+                        for day in history:
+                            if day < start:
+                                open_incidents, _ = update_incidents({"revenue": {"status": history[day]}}, open_incidents)
+                    state, new = update_incidents({"revenue": {"status": history[start]}}, open_incidents)
+                    yield {"report_date": start, "new_alerts": new}, state
+
+                with patch.object(replay, "iter_reports", side_effect=rows), patch.object(replay, "format_report", return_value="OK"):
+                    replay.run_next_day(first, path)
+                    replay.run_next_day(first, path)
+                    history[corrected] = "normal"
+                    replay.run_backfill(corrected, corrected, path)
+                    result = replay.run_next_day(first, path, cache=AggregateCache(Path(folder)))
+                    self.assertEqual(result[0], third)
+                    self.assertEqual(replay.saved_reports(path)[-1]["new_alerts"], ["revenue"])
+                    self.assertEqual(replay.pending_deliveries(path), [])
+
     def test_backfill_reports_blocked_cache_and_succeeds_after_retry(self):
         day = date(2026, 8, 24)
         params = {"end": day}
