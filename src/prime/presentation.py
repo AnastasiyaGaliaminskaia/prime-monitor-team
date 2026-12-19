@@ -62,21 +62,61 @@ def issues_text(issues):
     ]
 
 
-def _business_event(day, metric, alert, continuing=False):
-    observed, expected = alert["observed"], alert["expected"]
-    digits, unit = (0, " подписок") if metric == "ended_subscriptions" else (2, " ₽")
-    change = compare(observed, expected)
-    delta = f" ({change:+.1f}%)".replace(".", ",") if change is not None else ""
-    detail = f"{number(observed, digits)}{unit} при обычном значении {number(expected, digits)}{unit}{delta}."
-    if "channel" in alert:
-        detail += f" Ведущий канал: {alert['channel']} ({alert['channel_count']} завершений)."
-    if continuing:
-        detail = "Инцидент продолжается. " + detail
+def _business_event(day, metric, alert, opened):
+    # Дата первого сохранённого наблюдения может отличаться от даты открытия.
     return {
-        "id": f"{day}:{metric}", "date": day, "last_date": day, "type": "business",
-        "title": ALERT_TITLES.get(metric, metric), "detail": detail,
+        "id": f"{day}:{metric}", "date": day, "last_date": day, "period_end": day,
+        "type": "business", "metric": metric, "opened_on": day if opened else None,
+        "closed_on": None, "status": "open", "unverified_dates": [],
+        "latest_observation": {"date": day, "observed": alert["observed"], "expected": alert["expected"]},
+        "opening_channel": {"name": alert["channel"], "count": alert["channel_count"]}
+        if opened and "channel" in alert else None,
+        "title": ALERT_TITLES.get(metric, metric),
         "action": ALERT_ACTIONS.get(metric, "Посмотрите динамику и данные за эту дату."),
     }
+
+
+def _business_detail(event):
+    observation = event["latest_observation"]
+    observed, expected = observation["observed"], observation["expected"]
+    metric = event["metric"]
+    digits, unit = (0, " подписок") if metric == "ended_subscriptions" else (2, " ₽")
+    expected_digits = 1 if metric == "ended_subscriptions" and expected % 1 else digits
+    change = compare(observed, expected)
+    delta = f" ({change:+.1f}%)".replace(".", ",") if change is not None else ""
+    detail = f"{number(observed, digits)}{unit} при обычном значении {number(expected, expected_digits)}{unit}{delta}."
+    parts = []
+    if event["status"] == "closed":
+        parts.append(f"Инцидент завершён: норма подтверждена {label(event['closed_on'])}.")
+    elif event["status"] == "ended_unknown":
+        parts.append(f"Новый инцидент открыт {label(event['superseded_on'])}; дата завершения предыдущего неизвестна.")
+    elif event["status"] == "unverified":
+        parts.append("Текущее состояние не проверено; закрытие инцидента не подтверждено.")
+    elif event["opened_on"] != event["last_date"]:
+        parts.append("Инцидент продолжается.")
+    if event["opened_on"] is None:
+        parts.append("Дата открытия неизвестна (инцидент уже шёл на первом доступном наблюдении).")
+    if event["opened_on"] != observation["date"] or event["status"] != "open":
+        parts.append(f"Последнее подтверждение {label(observation['date'])}: {detail}")
+    else:
+        parts.append(detail)
+    channel = event["opening_channel"]
+    if channel:
+        parts.append(f"Ведущий канал при открытии {label(event['opened_on'])}: {channel['name']} "
+                     f"({number(channel['count'])} завершений).")
+    missing = event["unverified_dates"]
+    if missing:
+        dates = ", ".join(label(day) for day in missing[:3])
+        if len(missing) > 3:
+            dates += f" и ещё {len(missing) - 3} дн."
+        parts.append(f"Непроверенные даты: {dates}.")
+    return " ".join(parts)
+
+
+def _unverified(event, day):
+    event["status"] = "unverified"
+    event["period_end"] = day
+    event["unverified_dates"].append(day)
 
 
 def _events(rows):
@@ -92,7 +132,12 @@ def _events(rows):
         if not consecutive:
             previous_failures = set()
             quality = None
-            business = {}
+            if previous_day is not None:
+                missing = date.fromisoformat(previous_day) + DAY
+                while business and missing.isoformat() < day:
+                    for event in business.values():
+                        _unverified(event, missing.isoformat())
+                    missing += DAY
         new_events = []
         failures = [item["name"] for item in row.get("quality_checks", ()) if not item["ok"]]
         failed = set(failures)
@@ -116,23 +161,37 @@ def _events(rows):
 
         # Сохранённые оценки описывают каждый день, new_alerts — только начало инцидента.
         new_alerts = {alert["metric"]: alert for alert in row.get("new_alerts", ())}
-        assessments = {metric: alert for metric, alert in row.get("alert_assessments", {}).items()
-                       if alert["status"] == "anomaly"}
+        assessments = dict(row.get("alert_assessments", {}))
         assessments.update(new_alerts)
-        active = {}
-        for metric, alert in assessments.items():
-            event = _business_event(day, metric, alert, continuing=metric not in new_alerts)
-            if metric in new_alerts:
-                new_events.append(event.copy())
-            if metric in business and metric not in new_alerts:
-                previous = business[metric]
-                previous["last_date"] = day
-                previous["detail"] = event["detail"]
-                event = previous
-            else:
-                events.append(event)
-            active[metric] = event
-        business = active
+        for metric in dict.fromkeys((*business, *assessments)):
+            alert = assessments.get(metric, {})
+            opened = metric in new_alerts
+            status = "anomaly" if opened else alert.get("status")
+            previous = business.get(metric)
+            if status == "normal":
+                if previous is not None:
+                    previous.update(status="closed", closed_on=day)
+                    del business[metric]
+            elif status == "anomaly":
+                if previous is not None and not opened:
+                    previous.update(status="open", last_date=day, period_end=day,
+                                    latest_observation={"date": day, "observed": alert["observed"],
+                                                        "expected": alert["expected"]})
+                else:
+                    if previous is not None:
+                        # Новое открытие известно, но дата закрытия в сохранённой истории отсутствует.
+                        previous.update(status="ended_unknown", superseded_on=day)
+                    event = _business_event(day, metric, alert, opened)
+                    events.append(event)
+                    business[metric] = event
+                    if opened:
+                        new_events.append({**event, "detail": _business_detail(event)})
+            elif previous is not None:
+                # Пропуск, малая история и отсутствие оценки не доказывают норму.
+                _unverified(previous, day)
+    for event in events:
+        if event["type"] == "business":
+            event["detail"] = _business_detail(event)
     return events, new_events
 
 
@@ -163,7 +222,7 @@ def _demo_reports():
             {"name": "Снимок активных подписок", "ok": True, "detail": "Снимок на конец дня доступен."},
         ]
         alerts = []
-        assessments = {}
+        assessments = {"ended_subscriptions": {"status": "normal"}}
         if row["date"] in {"2026-08-22", "2026-08-23"}:
             alert = {"metric": "ended_subscriptions", "observed": row["ended_subscriptions"],
                      "expected": median(item["ended_subscriptions"] for item in rows[index - 21:index:7])}
@@ -254,6 +313,8 @@ def _render(rows, selected, mode):
         history.append({"date": key, **{metric: metric_value(values, metric) for metric in METRICS}})
     factors = row.get("factors", {})
     series = [factors.get(key) for key in FACTOR_KEYS]
+    channel_factors = row.get("channel_factors") or {}
+    leading = channel_factors.get("leading") if not channel_factors.get("reason") else None
     factor_issues = [item for section in factors.get("issues", {}).values() for item in issues_text(section)]
     if not factors:
         factor_issues = [{"date": None, "message": "Для сравнения нужны данные за две полные недели."}]
@@ -265,6 +326,9 @@ def _render(rows, selected, mode):
         "cbr": {"rate": rate["rubles_per_usd"], "effective_date": rate["effective_date"]} if rate else None,
         "cbr_status": "ok" if rate else "unavailable",
         "imoex": row.get("imoex"), "channel_factors": row.get("channel_factors"),
+        "leading_channel": {"name": leading["channel"], "delta": leading["delta"]}
+        if leading and leading.get("channel") is not None and leading.get("delta") is not None
+        and all(item is not None for item in series) else None,
         "checks": checks, "week_checks": week_checks, "events": events,
         "new_alerts": new_events,
         "status": "quality" if any(not item["ok"] for item in checks) else
@@ -287,4 +351,6 @@ def load_data_day(day=None, mode=None):
 def load_report(report_date=None, mode=None):
     if isinstance(report_date, str):
         report_date = date.fromisoformat(report_date)
+    if report_date == date.min:
+        raise ValueError("Дата отчёта должна быть не раньше 0001-01-02: нужны предыдущие сутки данных.")
     return load_data_day(report_date - DAY if report_date else None, mode)

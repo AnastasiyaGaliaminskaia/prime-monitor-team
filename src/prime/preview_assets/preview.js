@@ -10,6 +10,7 @@ const valueLabel = (value, metric) => value === null ? "Нет данных" :
   currency.format(value) + (metric.unit ? " " + metric.unit : "");
 const params = new URLSearchParams(location.search);
 let metricKey = params.get("metric") || "revenue";
+let fixedDay = false;
 let cardPeriod = "day";
 let report;
 let request;
@@ -28,8 +29,10 @@ function metric() {
 function updateAddress() {
   const url = new URL(location.href);
   url.searchParams.delete("date");
-  url.searchParams.set("day", report.day);
-  url.searchParams.set("metric", metric().key);
+  if (fixedDay) url.searchParams.set("day", report.day);
+  else url.searchParams.delete("day");
+  if (metric().key === "revenue") url.searchParams.delete("metric");
+  else url.searchParams.set("metric", metric().key);
   history.replaceState(null, "", url);
 }
 
@@ -101,7 +104,7 @@ function fillEvents() {
   const weekly = cardPeriod === "week";
   const first = all ? report.data_bounds.min : weekly ? report.week_checks[0].date : last;
   const days = all ? report.history.length : weekly ? 7 : 1;
-  const events = report.events.filter((event) => event.last_date >= first && event.date <= last &&
+  const events = report.events.filter((event) => (event.period_end || event.last_date) >= first && event.date <= last &&
     (filter === "all" || filter === event.type));
   const saved = report.saved_days.filter((day) => day >= first && day <= last).length;
   const coverage = saved < days ? " / отчёты за " + saved + " из " + days + " дней" : "";
@@ -274,6 +277,10 @@ function fillFactors() {
     briefDate(report.day) + " / к " + briefDate(previousStart) + " – " + briefDate(previousEnd) + " (UTC)";
   el("factor-wrap").hidden = !report.factors;
   el("factor-values").hidden = !report.factors;
+  const leading = report.factors && report.leading_channel;
+  el("leading-channel").hidden = !leading;
+  el("leading-channel").textContent = leading ?
+    "Ведущий канал по изменению выручки: " + leading.name + " / " + signed(leading.delta) + " ₽" : "";
   if (!report.factors) {
     const reasons = [...new Set(report.factor_issues.map((item) => item.message))];
     el("factor-detail").textContent = reasons.join(" ") || "Разложение выручки за этот период отсутствует.";
@@ -300,8 +307,9 @@ function updateView() {
   drawTrend(rows);
 }
 
-function setReport(result) {
+function setReport(result, selectedDay) {
   report = result;
+  fixedDay = Boolean(selectedDay);
   metricKey = metric().key;
   point = -1;
   const field = el("report-date");
@@ -309,7 +317,7 @@ function setReport(result) {
   field.value = report.day;
   field.disabled = false;
   const latest = report.latest_complete_day || report.data_bounds.max;
-  el("latest").disabled = report.day === latest;
+  el("latest").disabled = !fixedDay && report.day === latest;
   const latestTitle = report.latest_complete_day ? "Последний полный день" : "Последний отчёт";
   el("latest").textContent = el("latest").disabled ? "Открыт " + latestTitle.toLowerCase() : latestTitle;
   el("latest-status").hidden = !!report.latest_complete_day;
@@ -324,8 +332,7 @@ function setReport(result) {
     const rate = report.cbr.rate.toLocaleString("ru-RU", { maximumFractionDigits: 4 });
     cbr.textContent = "Курс ЦБ за 1 USD: " + rate + " ₽ (" + dateLabel(report.cbr.effective_date) + ")";
   } else {
-    cbr.textContent = report.cbr_status === "not_loaded" ?
-      "Курс ЦБ за этот день ещё не загружен." : "Курс ЦБ за этот день недоступен.";
+    cbr.textContent = "Курс ЦБ за этот день недоступен.";
   }
   if (report.imoex) {
     const index = report.imoex.latest;
@@ -352,7 +359,7 @@ async function loadReport(day, legacy = false) {
     const response = await fetch(path, { signal });
     if (!response.ok) throw new Error(await response.text());
     const result = await response.json();
-    if (!signal.aborted) setReport(result);
+    if (!signal.aborted) setReport(result, day);
   } catch (error) {
     if (signal.aborted) return;
     el("error").textContent = error.message;

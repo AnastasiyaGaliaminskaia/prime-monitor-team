@@ -111,9 +111,13 @@ def factor_text(report):
     previous, count, average, current = report["factors"]
     def signed(value):
         return ("+" if value > 0 else "") + number(value, 2)
-    return "\n".join((*heading, "",
-                      f"Предыдущая неделя – {number(previous, 2)} ₽",
-                      f"Число платежей – {signed(count)} ₽",
-                      f"Средний платёж – {signed(average)} ₽",
-                      f"Текущая неделя – {number(current, 2)} ₽",
-                      "", f"Итого – <b>{signed(current - previous)} ₽</b>"))
+    lines = [*heading, "",
+             f"Предыдущая неделя – {number(previous, 2)} ₽",
+             f"Число платежей – {signed(count)} ₽",
+             f"Средний платёж – {signed(average)} ₽",
+             f"Текущая неделя – {number(current, 2)} ₽",
+             "", f"Итого – <b>{signed(current - previous)} ₽</b>"]
+    leading = report.get("leading_channel")
+    if leading:
+        lines.append(f"Ведущий канал по изменению выручки – {escape(leading['name'])}: {signed(leading['delta'])} ₽")
+    return "\n".join(lines)
