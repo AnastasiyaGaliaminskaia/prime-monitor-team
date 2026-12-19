@@ -1,5 +1,4 @@
 from datetime import date
-import hashlib
 import logging
 import os
 import uuid
@@ -122,10 +121,7 @@ def fetch_subscription_movements(read, bounds: dict) -> pd.DataFrame:
               AND (ended_at IS NULL OR ended_at >= :start)
         ),
         baseline AS (
-            SELECT count(*) AS active_at_start
-            FROM relevant_subscriptions
-            WHERE started_at < :start
-              AND (ended_at IS NULL OR ended_at > :start)
+            SELECT count(*) AS active_at_start FROM relevant_subscriptions WHERE started_at < :start
         ),
         starts AS (
             SELECT CAST(started_at AS date) AS day, count(*) AS starts
@@ -184,7 +180,7 @@ def fetch_churn_cohorts(read, starts, ends) -> pd.DataFrame:
                count(*) FILTER (WHERE s.ended_at < p.end_day) AS ended
         FROM periods p
         LEFT JOIN relevant_subscriptions s ON s.started_at < p.start_day
-            AND (s.ended_at IS NULL OR s.ended_at > p.start_day)
+            AND (s.ended_at IS NULL OR s.ended_at >= p.start_day)
         GROUP BY p.start_day, p.end_day
     """, {
         "starts": list(starts),
@@ -277,7 +273,7 @@ def fetch_active_subscriptions(report_date: str) -> pd.DataFrame:
         WHERE started_at < CAST(:date AS DATE) + INTERVAL '1 day'
           AND (
                 ended_at IS NULL
-                OR ended_at > CAST(:date AS DATE)
+                OR ended_at >= CAST(:date AS DATE)
           )
     """
 
@@ -312,17 +308,17 @@ def fetch_churn_by_channel(report_date: str) -> pd.DataFrame:
     query = """
         SELECT
             CAST(s.ended_at AS DATE) AS churn_date,
-            COALESCE(NULLIF(TRIM(c.acquisition_channel), ''), 'без канала')
+            COALESCE(c.acquisition_channel, 'без канала')
                 AS acquisition_channel,
             COUNT(DISTINCT s.subscription_id) AS churned_subs
         FROM prime.subscriptions AS s
-        LEFT JOIN prime.clients AS c
+        JOIN prime.clients AS c
             ON c.client_id = s.owner_client_id
         WHERE s.ended_at >= CAST(:date AS DATE)
           AND s.ended_at < CAST(:date AS DATE) + INTERVAL '1 day'
         GROUP BY
             CAST(s.ended_at AS DATE),
-            COALESCE(NULLIF(TRIM(c.acquisition_channel), ''), 'без канала')
+            COALESCE(c.acquisition_channel, 'без канала')
         ORDER BY churned_subs DESC
     """
     logger.info("Загрузка глобального оттока по каналам за %s", report_date)
@@ -372,20 +368,8 @@ def _get_cached_or_fetch(report_date: str, metric_name: str, fetch_func, *, cach
     Запись сначала идёт во временный файл, затем атомарно переименовывается.
     """
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
-
-    # Один и тот же metric/date в разных БД не должен читать общий кеш.
-    # Пароль в идентификатор не попадает.
-    engine = get_engine()
-    try:
-        database_identity = engine.url.render_as_string(hide_password=True)
-    finally:
-        engine.dispose()
-    cache_namespace = hashlib.sha256(
-        f"{database_identity}|prime".encode("utf-8")
-    ).hexdigest()[:12]
-
     file_path = CACHE_DIR / (
-        f"{CACHE_VERSION}_{cache_namespace}_{metric_name}_{report_date}.parquet"
+        f"{CACHE_VERSION}_{metric_name}_{report_date}.parquet"
     )
 
     if file_path.exists():
