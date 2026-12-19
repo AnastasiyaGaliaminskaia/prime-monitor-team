@@ -214,6 +214,50 @@ class PresentationTests(unittest.TestCase):
         self.assertEqual(view["cbr"]["rate"], 82.92)
         json.dumps(view, allow_nan=False)
 
+    def test_leading_channel_is_shown_only_for_available_reconciled_factors(self):
+        from prime.messages import factor_text
+        row = report_row()
+        row["factors"] = dict(previous_revenue=100, payment_count_effect=-10,
+                              average_payment_effect=5, current_revenue=95)
+        row["channel_factors"] = {"reason": None, "leading": {"channel": "<partner>", "delta": -5}}
+        view = _render([replay._jsonable(row)], None, "database")
+        self.assertEqual(view["leading_channel"], {"name": "<partner>", "delta": -5})
+        self.assertIn("&lt;partner&gt;: -5,00 ₽", factor_text(view))
+        for reason in ("channel_totals_mismatch", "incomplete_windows"):
+            row["channel_factors"]["reason"] = reason
+            view = _render([replay._jsonable(row)], None, "database")
+            self.assertIsNone(view["leading_channel"])
+            self.assertNotIn("Ведущий канал", factor_text(view))
+        row["channel_factors"]["reason"] = None
+        row["factors"]["payment_count_effect"] = None
+        view = _render([replay._jsonable(row)], None, "database")
+        self.assertIsNone(view["leading_channel"])
+
+
+class PreviewRequestTests(unittest.TestCase):
+    def test_dates_and_legacy_links_use_same_data_day(self):
+        from prime import presentation, preview
+        def request(path):
+            handler = preview.PreviewHandler.__new__(preview.PreviewHandler)
+            handler.path = path
+            handler.respond = Mock()
+            handler.do_GET()
+            return handler.respond.call_args.args
+        with patch.object(presentation, "env", return_value={"PRIME_SOURCE": "demo"}):
+            for path in ("/report.json?date=0001-01-01", "/report.json?date=", "/report.json?day=not-a-date"):
+                with self.subTest(path=path):
+                    status, mime, body = request(path)
+                    self.assertEqual(status, 400)
+                    self.assertTrue(body)
+            day = request("/report.json?day=2026-08-22")
+            legacy = request("/report.json?date=2026-08-23")
+            self.assertEqual(day, legacy)
+            self.assertEqual(day[0], 200)
+            self.assertEqual(json.loads(day[2])["day"], "2026-08-22")
+            latest = request("/report.json")
+            self.assertEqual(latest[0], 200)
+            self.assertEqual(json.loads(latest[2])["day"], "2026-08-29")
+
 
 class DeliveryTests(unittest.TestCase):
     def test_schedule_resumes_first_missing_data_day_after_failure_and_shutdown(self):

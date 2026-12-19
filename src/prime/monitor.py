@@ -116,7 +116,7 @@ def check_connections(day):
         checks.append(False)
 
     cbr_ok = load_cbr_rate(day) is not None
-    print(f"Банк России за {day}: " + ("курс получен" if cbr_ok else "курс не получен после двух попыток"))
+    print(f"Банк России за {day}: " + ("курс получен" if cbr_ok else "предупреждение: курс недоступен"))
     moex_ok = load_imoex(day + DAY) is not None
     print(f"Мосбиржа на {day}: " + ("индекс получен" if moex_ok else "предупреждение: индекс недоступен"))
     checks.append(cbr_ok or moex_ok)

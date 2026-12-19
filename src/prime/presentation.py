@@ -313,6 +313,8 @@ def _render(rows, selected, mode):
         history.append({"date": key, **{metric: metric_value(values, metric) for metric in METRICS}})
     factors = row.get("factors", {})
     series = [factors.get(key) for key in FACTOR_KEYS]
+    channel_factors = row.get("channel_factors") or {}
+    leading = channel_factors.get("leading") if not channel_factors.get("reason") else None
     factor_issues = [item for section in factors.get("issues", {}).values() for item in issues_text(section)]
     if not factors:
         factor_issues = [{"date": None, "message": "Для сравнения нужны данные за две полные недели."}]
@@ -324,6 +326,9 @@ def _render(rows, selected, mode):
         "cbr": {"rate": rate["rubles_per_usd"], "effective_date": rate["effective_date"]} if rate else None,
         "cbr_status": "ok" if rate else "unavailable",
         "imoex": row.get("imoex"), "channel_factors": row.get("channel_factors"),
+        "leading_channel": {"name": leading["channel"], "delta": leading["delta"]}
+        if leading and leading.get("channel") is not None and leading.get("delta") is not None
+        and all(item is not None for item in series) else None,
         "checks": checks, "week_checks": week_checks, "events": events,
         "new_alerts": new_events,
         "status": "quality" if any(not item["ok"] for item in checks) else
@@ -346,4 +351,6 @@ def load_data_day(day=None, mode=None):
 def load_report(report_date=None, mode=None):
     if isinstance(report_date, str):
         report_date = date.fromisoformat(report_date)
+    if report_date == date.min:
+        raise ValueError("Дата отчёта должна быть не раньше 0001-01-02: нужны предыдущие сутки данных.")
     return load_data_day(report_date - DAY if report_date else None, mode)

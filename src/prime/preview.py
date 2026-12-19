@@ -22,7 +22,7 @@ STATIC = {
 class PreviewHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         url = urlsplit(self.path)
-        query = parse_qs(url.query)
+        query = parse_qs(url.query, keep_blank_values=True)
         if url.path in STATIC:
             name, mime = STATIC[url.path]
             self.respond(HTTPStatus.OK, mime, (ASSETS / name).read_text(encoding="utf-8"))
