@@ -73,7 +73,9 @@ def load_daily(
         daily["new_subscriptions"] = movements["starts"]
         daily["ended_subs"] = movements["ended_subs"]
         daily["ended_subscriptions"] = daily["ended_subs"]
-        daily["active_subs_eod"] = movements["active_at_start"] + (movements["starts"] - movements["ended_subs"]).cumsum()
+        # После пропуска неизвестен и остаток каждого следующего дня этого диапазона.
+        change = movements["starts"] - movements["ended_subs"]
+        daily["active_subs_eod"] = movements["active_at_start"] + change.cumsum(skipna=False)
         # Календарь и сверка двух независимых агрегаций завершений.
         ended_by_channel["day"] = pd.to_datetime(ended_by_channel["day"])
         channel_totals = ended_by_channel.groupby("day")["ended_subs"].sum().reindex(calendar, fill_value=0)

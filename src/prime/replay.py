@@ -79,6 +79,12 @@ def save_day(row: dict, path: Path = DEFAULT_STORE) -> str:
     text = format_report(row)
     with closing(_open_store(path)) as conn, conn:
         _save_report(conn, row["report_date"], text, row)
+        # Ручной отчёт мог изменить историю уже пройденных дней. Как после
+        # частичного backfill, следующий replay восстановит инциденты заново.
+        conn.execute(
+            "UPDATE replay_state SET incidents = 'null' WHERE id = 1 AND last_date >= ?",
+            (row["report_date"].isoformat(),),
+        )
     return text
 
 

@@ -95,7 +95,12 @@ def _incidents_before(
 
 
 def day_checks(row: pd.Series) -> list[dict]:
-    return checks.day_checks(row)
+    results = checks.day_checks(row)
+    # Завершения за сегодня могут сходиться даже при разрыве в истории остатков.
+    if "active_subs_eod" in row and pd.isna(row["active_subs_eod"]):
+        results.append({"name": "Остаток активных подписок", "ok": False,
+                        "detail": REASONS["missing_active_snapshot"]})
+    return results
 
 
 def iter_reports(

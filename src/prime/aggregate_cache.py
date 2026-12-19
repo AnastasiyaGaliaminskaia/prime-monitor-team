@@ -8,6 +8,7 @@ from datetime import date
 from hashlib import sha256
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+from uuid import uuid4
 
 import pandas as pd
 
@@ -23,9 +24,25 @@ class AggregateCache:
     def __init__(self, directory: Path = DEFAULT_CACHE_DIR, *, refresh: bool = False):
         self.directory = directory
         self.refresh = refresh
+        self._refresh_id = uuid4().hex if refresh else ""
 
     def read(self, name: str, params: dict, fetch: Callable[[], pd.DataFrame]) -> pd.DataFrame:
-        key = json.dumps(params, sort_keys=True, default=date.isoformat)
+        # У диапазонов одного агрегата общая версия. Например, изменение
+        # движения в июне может изменить начальный остаток в июле.
+        version_file = self.directory / f"{name}.version"
+        version = self._refresh_id
+        if not self.refresh:
+            try:
+                version = version_file.read_text(encoding="ascii")
+                if not version:
+                    raise ValueError("Пустая версия кэша")
+            except FileNotFoundError:
+                version = ""  # Кэш, созданный до первого пересчёта.
+            except (OSError, ValueError):
+                log.warning("Не удалось прочитать версию кэша %s, загружаем из БД", name)
+                return fetch()
+
+        key = version + json.dumps(params, sort_keys=True, default=date.isoformat)
         digest = sha256(key.encode("utf-8")).hexdigest()
         path = self.directory / f"{name}_{digest}.parquet"
 
@@ -48,6 +65,11 @@ class AggregateCache:
                 temporary = Path(file.name)
             frame.to_parquet(temporary, index=False)
             temporary.replace(path)
+            if self.refresh:
+                # Публикуем версию только после успешной записи Parquet.
+                temporary = self.directory / f"{name}.{version}.tmp"
+                temporary.write_text(version, encoding="ascii")
+                temporary.replace(version_file)
         except (OSError, ValueError) as error:
             if self.refresh:
                 raise CacheRefreshError(
