@@ -10,7 +10,7 @@ from sqlalchemy import text
 
 from prime.analytics_data import load_churn_cohorts, load_daily, load_payment_channels
 from prime.config import get_engine, load_schema
-from prime.metrics import period_metrics
+from prime.metrics import period_metrics, revenue
 
 
 @unittest.skipUnless(os.getenv("PRIME_TEST_DB") == "1", "нужна учебная PostgreSQL")
@@ -123,6 +123,11 @@ class ReferenceTests(unittest.TestCase):
             channels = load_payment_channels(*period)
             cohort = load_churn_cohorts([period])[period]
             extra, _ = load_daily(date(2026, 2, 3), date(2026, 2, 6))
+        # Независимо сверяем SQL-агрегат со списком операций за те же сутки UTC.
+        operations = pd.read_sql(text(sources + """
+            SELECT status, amount FROM payments WHERE paid_at >= :start AND paid_at < :end
+        """), self.conn, params={"start": period[0], "end": period[1]})
+        self.assertEqual(daily.revenue.iloc[0], revenue(operations.to_dict("records")))
         self.assertTrue(extra.has_sessions.all())
         self.assertEqual(extra.payment_quality.tolist(), ["no_payments_in_source", "no_completed_payment_attempts", "ok"])
         self.assertTrue(extra.revenue.iloc[:2].isna().all())

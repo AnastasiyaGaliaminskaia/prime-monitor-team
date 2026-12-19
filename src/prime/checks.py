@@ -92,7 +92,9 @@ def payment_quality(daily: pd.DataFrame) -> pd.Series:
     status.loc[hours.ne(24)] = "incomplete_coverage"
     status.loc[hours.eq(0)] = "no_payments_in_source"
     if "payment_rows" in daily:
-        status.loc[hours.eq(0) & daily["payment_rows"].gt(0)] = "no_completed_payment_attempts"
+        has_rows = daily["payment_rows"].gt(0).fillna(False)
+        status.loc[~has_rows] = "no_payments_in_source"
+        status.loc[hours.eq(0) & has_rows] = "no_completed_payment_attempts"
     return status
 
 

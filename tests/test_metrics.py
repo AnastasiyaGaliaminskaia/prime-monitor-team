@@ -4,7 +4,7 @@ from datetime import date
 
 import pandas as pd
 
-from prime.analytics_data import _payment_quality
+from prime.checks import payment_quality
 from prime.metrics import period_metrics, revenue
 
 
@@ -58,7 +58,7 @@ class MetricsTests(unittest.TestCase):
         self.daily["payment_hours"] = 12
         self.daily["bad_amounts"] = 0
         self.daily["has_sessions"] = True
-        self.daily["payment_quality"] = _payment_quality(self.daily)
+        self.daily["payment_quality"] = payment_quality(self.daily)
         self.daily["payments_complete"] = self.daily.payment_quality.eq("ok")
         self.assertIsNone(self.metrics()["revenue"])
         self.assertEqual(self.metrics()["ended_subscriptions"], 3)
@@ -96,4 +96,4 @@ class MetricsTests(unittest.TestCase):
         self.daily["payment_hours"] = 24
         self.daily["has_sessions"] = True
         self.daily["bad_amounts"] = pd.array([0, pd.NA, 1], dtype="Int64")
-        self.assertEqual(_payment_quality(self.daily).tolist(), ["ok", "invalid_amount", "invalid_amount"])
+        self.assertEqual(payment_quality(self.daily).tolist(), ["ok", "invalid_amount", "invalid_amount"])

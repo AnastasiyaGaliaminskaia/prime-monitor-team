@@ -1,7 +1,9 @@
 """Дневные агрегаты учебной базы для отчёта и аналитических ноутбуков ПРАЙМ."""
+import os
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
 from datetime import date
+from hashlib import sha256
 
 import pandas as pd
 
@@ -13,10 +15,6 @@ FIRST_DAY = date(2025, 1, 6)
 AFTER_LAST_DAY = date(2026, 8, 31)
 
 
-def _payment_quality(daily: pd.DataFrame) -> pd.Series:
-    return checks.payment_quality(daily)
-
-
 @contextmanager
 def _read_aggregates(
     cache: AggregateCache | None,
@@ -25,6 +23,9 @@ def _read_aggregates(
     with ExitStack() as stack:
         conn = None
         schema = load_schema()
+        dsn = os.getenv("PRIME_DSN", "")
+        # У разных баз бывает одинаковое имя схемы. Строку подключения в файлы не пишем.
+        source = sha256(dsn.encode()).hexdigest()[:16] if dsn else ""
 
         def read(name: str, sql: str, params: dict) -> pd.DataFrame:
             def fetch() -> pd.DataFrame:
@@ -37,6 +38,8 @@ def _read_aggregates(
                 return data.read_sql(conn, sql, params)
 
             cache_name = name if schema == "prime" else f"{name}-{schema}"
+            if source:
+                cache_name = f"{cache_name}-{source}"
             return fetch() if cache is None else cache.read(cache_name, params, fetch)
 
         yield read
@@ -60,7 +63,7 @@ def load_daily(
     calendar = pd.date_range(start, pd.Timestamp(end) - pd.Timedelta(days=1), name="day")
     payments["day"] = pd.to_datetime(payments["day"])
     daily = payments.set_index("day").reindex(calendar)
-    daily["payment_quality"] = _payment_quality(daily)
+    daily["payment_quality"] = checks.payment_quality(daily)
     daily["payments_complete"] = daily["payment_quality"].eq("ok")
     columns = ["payments_count", "total_revenue", "failed_attempts", "completed_attempts", "new_paying_clients"]
     daily[columns] = daily[columns].where(daily["payments_complete"], axis=0)
@@ -79,9 +82,7 @@ def load_daily(
         # Календарь и сверка двух независимых агрегаций завершений.
         ended_by_channel["day"] = pd.to_datetime(ended_by_channel["day"])
         channel_totals = ended_by_channel.groupby("day")["ended_subs"].sum().reindex(calendar, fill_value=0)
-        daily["subscriptions_complete"], daily["subscription_quality"] = checks.subscription_quality(
-            movements, channel_totals
-        )
+        _, daily["subscription_quality"] = checks.subscription_quality(movements, channel_totals)
     return daily, ended_by_channel
 
 

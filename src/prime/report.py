@@ -108,6 +108,8 @@ def iter_reports(
 ):
     """Считать отчёты по датам включительно, загружая витрину за диапазон один раз."""
     validate_report_range(start, end)
+    if cache is not None:
+        cache = cache.snapshot()
     one_day = timedelta(days=1)
     week = timedelta(days=7)
     first_event_day = start - one_day

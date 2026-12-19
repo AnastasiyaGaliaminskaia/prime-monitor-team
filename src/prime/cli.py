@@ -8,7 +8,7 @@ from pathlib import Path
 
 from .aggregate_cache import AggregateCache, CacheRefreshError
 from .config import load_replay_start
-from .replay import DEFAULT_STORE, run_backfill, run_next_day, save_day
+from .replay import DEFAULT_STORE, run_backfill, run_manual_day, save_day
 from .report import ReportDateError, build_day
 from .store import env
 
@@ -42,7 +42,7 @@ def main() -> int:
         if args.command == "report":
             print(save_day(build_day(args.date, cache=cache)))
         elif args.command == "replay":
-            result = run_next_day(load_replay_start(), cache=cache)
+            result = run_manual_day(load_replay_start(), cache=cache)
             if result:
                 day, report_text = result
                 log.info("Replay: отчёт сохранён за %s", day)

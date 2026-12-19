@@ -1,5 +1,6 @@
 """Интеграция выгрузок, проверок и отчёта без подключения к внешним сервисам."""
 
+import os
 import unittest
 from datetime import date
 from pathlib import Path
@@ -63,15 +64,41 @@ class DataIntegrationTests(unittest.TestCase):
         self.assertEqual([item["ok"] for item in first["quality_checks"]], [True] * 5)
         self.assertEqual(first["new_alerts"][0]["channel"], "partner_telecom")
 
+    def test_cache_separates_databases_with_the_same_schema(self):
+        day = date(2026, 6, 13)
+        first = payment_days().head(1)
+        second = first.assign(total_revenue=42000.0)
+        with (
+            TemporaryDirectory() as folder,
+            patch.dict(os.environ, PRIME_SCHEMA="prime"),
+            patch.object(analytics_data, "get_engine"),
+            patch.object(data, "read_sql", side_effect=[first, second]) as sql,
+        ):
+            cache = AggregateCache(Path(folder))
+            for source, expected in [("db1", 30000), ("db2", 42000), ("db1", 30000)]:
+                os.environ["PRIME_DSN"] = f"postgresql://user:example@localhost/{source}"
+                daily, _ = analytics_data.load_daily(day, date(2026, 6, 14), cache=cache)
+                self.assertEqual(daily.revenue.iloc[0], expected)
+            self.assertEqual(sql.call_count, 2)
+            self.assertFalse(any("example" in path.name for path in Path(folder).iterdir()))
+
+    def test_missing_rows_override_apparent_full_coverage(self):
+        payments = payment_days()
+        payments.loc[payments.index[-1], ["payment_rows", "total_revenue"]] = [0, 1000000]
+        self.check_payment_alert_blocked(payments, "no_payments_in_source", 0)
+
     def test_invalid_totals_cannot_trigger_revenue_drop(self):
         payments = payment_days()
         payments.loc[payments.index[-1], "total_revenue"] = 0
+        self.check_payment_alert_blocked(payments, "invalid_payment_totals", 3)
+
+    def check_payment_alert_blocked(self, payments, reason, check_index):
         with patch.object(data, "fetch_daily_payments", return_value=payments):
             daily, _ = analytics_data.load_daily(date(2026, 6, 13), date(2026, 8, 23))
         row = daily.iloc[-1]
-        self.assertEqual(row["payment_quality"], "invalid_payment_totals")
+        self.assertEqual(row["payment_quality"], reason)
         self.assertTrue(pd.isna(row["revenue"]))
-        self.assertFalse(report.day_checks(row)[3]["ok"])
+        self.assertFalse(report.day_checks(row)[check_index]["ok"])
         daily["ended_subscriptions"] = 250
         daily["subscription_quality"] = "reconciled"
         alerts = detect_anomalies(daily, date(2026, 8, 22))
