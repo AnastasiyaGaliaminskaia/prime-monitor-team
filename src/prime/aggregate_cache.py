@@ -21,23 +21,75 @@ class CacheRefreshError(RuntimeError):
 
 
 class AggregateCache:
-    def __init__(self, directory: Path = DEFAULT_CACHE_DIR, *, refresh: bool = False):
+    def __init__(
+        self, directory: Path = DEFAULT_CACHE_DIR, *, refresh: bool = False, deferred: bool = False,
+    ):
         self.directory = directory
         self.refresh = refresh
         self._refresh_id = uuid4().hex if refresh else ""
+        self._deferred = deferred
+        self._updates = {}
+        self._snapshot = None
+
+    def _versions(self) -> dict:
+        try:
+            versions = json.loads((self.directory / "versions.json").read_text(encoding="ascii"))
+        except FileNotFoundError:
+            return {}
+        if not isinstance(versions, dict) or not all(isinstance(v, str) and v for v in versions.values()):
+            raise ValueError("Повреждён список версий кэша")
+        return versions
+
+    def snapshot(self):
+        """Все запросы одного отчёта должны видеть одну и ту же версию данных."""
+        if self.refresh:
+            return self
+        cache = AggregateCache(self.directory)
+        try:
+            cache._snapshot = self._versions()
+        except (OSError, ValueError):
+            log.warning("Не удалось прочитать версии кэша, загружаем отчёт из БД")
+            return None
+        return cache
+
+    def publish(self) -> None:
+        """Переключить все обновлённые агрегаты одной заменой файла."""
+        if not self._updates:
+            return
+        temporary = self.directory / f"{self._refresh_id}.tmp"
+        try:
+            versions = self._versions()
+            versions.update(self._updates)
+            temporary.write_text(json.dumps(versions, sort_keys=True), encoding="ascii")
+            temporary.replace(self.directory / "versions.json")
+            self._updates.clear()
+        except ValueError as error:
+            raise CacheRefreshError(
+                f"Повреждён файл {self.directory / 'versions.json'}. "
+                "Переместите папку кэша и повторите backfill."
+            ) from error
+        except OSError as error:
+            raise CacheRefreshError("Не удалось обновить версии Parquet-кэша") from error
+        finally:
+            with suppress(OSError):
+                temporary.unlink(missing_ok=True)
 
     def read(self, name: str, params: dict, fetch: Callable[[], pd.DataFrame]) -> pd.DataFrame:
-        # У диапазонов одного агрегата общая версия. Например, изменение
-        # движения в июне может изменить начальный остаток в июле.
-        version_file = self.directory / f"{name}.version"
+        # Изменение движения в июне может изменить начальный остаток в июле.
+        # Поэтому диапазоны одного агрегата используют общую версию.
         version = self._refresh_id
         if not self.refresh:
             try:
-                version = version_file.read_text(encoding="ascii")
-                if not version:
-                    raise ValueError("Пустая версия кэша")
+                versions = self._snapshot if self._snapshot is not None else self._versions()
+                if name in versions:
+                    version = versions[name]
+                else:
+                    # Старый кэш с отдельным файлом версии на каждый агрегат.
+                    version = (self.directory / f"{name}.version").read_text(encoding="ascii")
+                    if not version:
+                        raise ValueError("Пустая версия кэша")
             except FileNotFoundError:
-                version = ""  # Кэш, созданный до первого пересчёта.
+                version = ""
             except (OSError, ValueError):
                 log.warning("Не удалось прочитать версию кэша %s, загружаем из БД", name)
                 return fetch()
@@ -66,10 +118,9 @@ class AggregateCache:
             frame.to_parquet(temporary, index=False)
             temporary.replace(path)
             if self.refresh:
-                # Публикуем версию только после успешной записи Parquet.
-                temporary = self.directory / f"{name}.{version}.tmp"
-                temporary.write_text(version, encoding="ascii")
-                temporary.replace(version_file)
+                self._updates[name] = version
+                if not self._deferred:
+                    self.publish()
         except (OSError, ValueError) as error:
             if self.refresh:
                 raise CacheRefreshError(

@@ -15,9 +15,10 @@ from unittest.mock import patch
 import pandas as pd
 
 from prime import cli, replay, report
-from prime.aggregate_cache import AggregateCache
+from prime.aggregate_cache import AggregateCache, CacheRefreshError
 from prime.alerts import detect_anomalies, update_incidents
-from prime.analytics_data import _payment_quality, load_payment_channels
+from prime.analytics_data import load_payment_channels
+from prime.checks import payment_quality
 from prime.metrics import payment_totals
 from prime.presentation import _render
 
@@ -39,7 +40,7 @@ class DataQualityTests(unittest.TestCase):
         spikes = pd.date_range("2026-08-22", "2026-08-23")
         daily.loc[spikes, "ended_subs"] = 14000
         daily["ended_subscriptions"] = daily["ended_subs"]
-        daily["payment_quality"] = _payment_quality(daily)
+        daily["payment_quality"] = payment_quality(daily)
         daily["payments_complete"] = daily["payment_quality"].eq("ok")
         daily["revenue"] = daily["total_revenue"]
         daily["average_payment"] = daily["revenue"] / daily["payments_count"]
@@ -113,7 +114,7 @@ class DataQualityTests(unittest.TestCase):
         }, index=days)
         affected = days[-1]
         daily.loc[affected, ["payment_hours", "payments_count", "total_revenue", "revenue"]] = [2, 2, 200, 200]
-        daily["payment_quality"] = _payment_quality(daily)
+        daily["payment_quality"] = payment_quality(daily)
         daily["payments_complete"] = daily["payment_quality"].eq("ok")
         self.assertEqual(daily.at[affected, "payment_quality"], "incomplete_coverage")
         self.assertEqual(detect_anomalies(daily, affected.date())["revenue"]["status"], "missing_data")
@@ -167,6 +168,21 @@ class AggregateCacheTests(unittest.TestCase):
                 pd.testing.assert_frame_equal(reopened.read("daily_payments_v2", params, no_database), corrected)
             for name in ("daily_payments_v2-other", "subscription_movements"):
                 pd.testing.assert_frame_equal(reopened.read(name, day, no_database), old)
+
+    def test_damaged_version_file_does_not_return_stale_data(self):
+        with TemporaryDirectory() as folder:
+            cache = AggregateCache(Path(folder))
+            cache.read("payments", {}, lambda: pd.DataFrame({"value": [1]}))
+            path = cache.directory / "versions.json"
+            path.write_text("{", encoding="ascii")
+            with self.assertLogs("prime.aggregate_cache", level="WARNING"):
+                self.assertIsNone(cache.snapshot())
+                current = cache.read("payments", {}, lambda: pd.DataFrame({"value": [2]}))
+            self.assertEqual(current.at[0, "value"], 2)
+            refresh = AggregateCache(cache.directory, refresh=True)
+            with self.assertRaisesRegex(CacheRefreshError, "versions.json"):
+                refresh.read("payments", {}, lambda: current)
+            self.assertEqual(path.read_text(encoding="ascii"), "{")
 
     def test_ranges_loaded_in_one_backfill_share_version(self):
         periods = [{"starts": [date(2026, 6, i)], "ends": [date(2026, 6, i + 1)]} for i in (1, 2)]
@@ -306,6 +322,106 @@ class BackfillTests(unittest.TestCase):
                 with closing(sqlite3.connect(path)) as conn:
                     self.assertEqual(conn.execute("SELECT report FROM reports").fetchone(), ("200",))
                 self.assertEqual(cache.read("daily_payments", params, fetch).at[0, "revenue"], 200)
+
+    def test_refresh_failure_preserves_entire_previous_report(self):
+        day = date(2026, 8, 24)
+        names = ("daily_payments", "subscription_movements")
+        value = 100
+
+        def rows(start, end, *, cache):
+            for name in names:
+                cache.read(name, {}, lambda: pd.DataFrame({"value": [value]}))
+            yield {"report_date": day, "value": value}, set()
+
+        def cached_values(cache):
+            return [cache.read(name, {}, lambda: self.fail("Агрегат потерян")).at[0, "value"] for name in names]
+
+        replace = Path.replace
+
+        def blocked(source, target):
+            if target.name.startswith(blocked_name):
+                raise PermissionError("Файл занят")
+            return replace(source, target)
+
+        with (
+            TemporaryDirectory() as folder,
+            patch.object(replay, "iter_reports", side_effect=rows),
+            patch.object(replay, "format_report", return_value="OK"),
+        ):
+            path = Path(folder) / "reports.sqlite3"
+            cache = AggregateCache(Path(folder) / "cache")
+            replay.run_backfill(day, day, path, cache=cache)
+            previous = cache.snapshot()
+            value = 200
+            for blocked_name in ("subscription_movements", "versions.json"):
+                with self.subTest(blocked_name=blocked_name), patch.object(Path, "replace", blocked):
+                    with self.assertRaises(CacheRefreshError):
+                        replay.run_backfill(day, day, path, cache=cache)
+                    self.assertEqual(cached_values(cache), [100, 100])
+                    self.assertEqual(replay.saved_reports(path)[0]["value"], 100)
+            replay.run_backfill(day, day, path, cache=cache)
+            self.assertEqual(cached_values(cache), [200, 200])
+            self.assertEqual(cached_values(previous), [100, 100])
+            self.assertEqual(replay.saved_reports(path)[0]["value"], 200)
+
+    def test_backfill_rolls_back_first_day_if_second_day_fails(self):
+        first, second = date(2026, 8, 23), date(2026, 8, 24)
+        rows = [({"report_date": first}, set()), ({"report_date": second}, set())]
+        with (
+            TemporaryDirectory() as folder,
+            patch.object(replay, "iter_reports", return_value=iter(rows)),
+            patch.object(replay, "format_report", side_effect=["OK", ValueError("Ошибка второго дня")]),
+        ):
+            path = Path(folder) / "reports.sqlite3"
+            with self.assertRaises(ValueError):
+                replay.run_backfill(first, second, path)
+            self.assertEqual(replay.saved_reports(path), [])
+
+    def test_manual_replay_does_not_skip_delivery(self):
+        first, second = date(2026, 8, 23), date(2026, 8, 24)
+
+        def rows(start, end, **kwargs):
+            yield {"report_date": start}, {"revenue"}
+
+        with (
+            TemporaryDirectory() as folder,
+            patch.object(replay, "iter_reports", side_effect=rows),
+            patch.object(replay, "format_report", return_value="OK"),
+        ):
+            path = Path(folder) / "reports.sqlite3"
+            replay.run_next_day(first, path, run_day="2026-12-19", enqueue_delivery=True)
+            replay.mark_delivered(first.isoformat(), path)
+            future = date(2026, 8, 31)
+            replay.run_backfill(future, future, path)
+            with (
+                patch.object(cli, "run_manual_day", partial(replay.run_manual_day, path=path)),
+                patch.object(cli, "load_replay_start", return_value=first),
+                patch.object(cli, "Path", side_effect=lambda name: Path(folder) / name),
+                patch.object(cli.logging, "basicConfig"),
+                patch.object(sys, "argv", ["prime", "replay"]),
+                redirect_stdout(io.StringIO()),
+            ):
+                self.assertEqual(cli.main(), 0)
+            self.assertEqual(replay.saved_reports(path)[1]["report_date"], second.isoformat())
+            self.assertEqual(replay.run_manual_day(first, path)[0], date(2026, 8, 25))
+            self.assertEqual(replay.pending_deliveries(path), [])
+            scheduled = replay.run_next_day(first, path, run_day="2026-12-20", enqueue_delivery=True)
+            self.assertEqual(scheduled[0], second)
+            self.assertEqual(replay.pending_deliveries(path), [second.isoformat()])
+            self.assertIsNone(replay.run_next_day(first, path, run_day="2026-12-20", enqueue_delivery=True))
+
+    def test_manual_replay_before_first_delivery_and_at_end(self):
+        last = date(2026, 8, 31)
+        with (
+            TemporaryDirectory() as folder,
+            patch.object(replay, "iter_reports", side_effect=lambda *a, **k: iter([({"report_date": last}, set())])),
+            patch.object(replay, "format_report", return_value="OK"),
+        ):
+            path = Path(folder) / "reports.sqlite3"
+            self.assertEqual(replay.run_manual_day(last, path)[0], last)
+            self.assertIsNone(replay.run_manual_day(last, path))
+            self.assertEqual(replay.run_next_day(last, path, enqueue_delivery=True)[0], last)
+            self.assertEqual(replay.pending_deliveries(path), [last.isoformat()])
 
     def test_backfill_restores_incident_across_long_gap(self):
         days = pd.date_range("2026-05-01", "2026-08-22")
