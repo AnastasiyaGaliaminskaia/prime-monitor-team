@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
-from time import sleep
+from time import monotonic, sleep
 from xml.etree import ElementTree
 
 import requests
@@ -17,6 +17,7 @@ log = logging.getLogger(__name__)
 CBR_URL = "https://www.cbr.ru/scripts/XML_daily.asp"
 IMOEX_URL = "https://iss.moex.com/iss/history/engines/stock/markets/index/securities/IMOEX.json"
 HTTP_TIMEOUT = (5, 8)
+MAX_TOTAL_WAIT_SECONDS = 40
 
 
 @dataclass(frozen=True)
@@ -45,17 +46,24 @@ class IndexChange:
 
 
 def _get(url: str, params: dict, source: str, *, verify: bool | str = True) -> requests.Response | None:
-    """Выполняет HTTP-запрос с повторами при временных ошибках."""
+    """Выполняет HTTP-запрос с повторами и общим пределом ожидания."""
     max_attempts = 3
+    deadline = monotonic() + MAX_TOTAL_WAIT_SECONDS
 
     for attempt in range(1, max_attempts + 1):
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            log.warning("%s: превышен общий лимит ожидания внешнего источника", source)
+            return None
+
         retry_delay = None
+        timeout = (min(HTTP_TIMEOUT[0], remaining), min(HTTP_TIMEOUT[1], remaining))
 
         try:
             response = requests.get(
                 url,
                 params=params,
-                timeout=HTTP_TIMEOUT,
+                timeout=timeout,
                 verify=verify,
             )
             response.raise_for_status()
@@ -108,9 +116,15 @@ def _get(url: str, params: dict, source: str, *, verify: bool | str = True) -> r
             return None
 
         if attempt < max_attempts:
-            # Если сервер прислал Retry-After, соблюдаем его; иначе используем
-            # короткую экспоненциальную паузу: 1, затем 2 секунды.
+            remaining = deadline - monotonic()
             delay = retry_delay if retry_delay is not None else 2 ** (attempt - 1)
+            if remaining <= 0 or delay > remaining:
+                log.warning(
+                    "%s: повтор отложен на %.1f сек., что превышает оставшийся лимит ожидания; "
+                    "запрос прекращён",
+                    source, delay,
+                )
+                return None
             log.info("%s: повтор запроса через %.1f сек.", source, delay)
             sleep(delay)
 
