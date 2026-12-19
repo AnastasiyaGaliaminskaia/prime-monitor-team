@@ -33,6 +33,11 @@ class TelegramError(RuntimeError):
         self.status = status
 
 
+class NoSubscribersError(TelegramError):
+    def __init__(self):
+        super().__init__("Нет подписанных чатов Telegram. Выполните /subscribe и повторите запуск.")
+
+
 class Telegram:
     def __init__(self, token):
         bot_id, separator, secret = token.partition(":")
@@ -99,6 +104,8 @@ def subscribed_chats(bot):
 def publish(bot, report):
     """Повторный запуск пропускает уже доставленные сводки и алёрты."""
     chats = subscribed_chats(bot)
+    if not chats:
+        raise NoSubscribersError()
     messages = [(f"report:{report['date']}", summary_text(report, html=True))]
     messages += [(f"alert:{event['id']}", alert_text(event, report["source"], html=True))
                  for event in report["new_alerts"]]
@@ -122,7 +129,7 @@ def publish(bot, report):
                         conn.execute("UPDATE bot_chats SET subscribed=0 WHERE bot=? AND chat=?", (bot.bot_id, chat))
                         LOGGER.warning("Чат недоступен (%s), подписка отключена. Не доставлено: %s", error.status, item)
                     else:
-                        LOGGER.warning("Не доставлено в Telegram: %s (код %s). Повтор из очереди.",
+                        LOGGER.warning("Не доставлено в Telegram: %s (код %s). Требуется повтор доставки.",
                                        item, error.status)
                     failures += 1
                     break

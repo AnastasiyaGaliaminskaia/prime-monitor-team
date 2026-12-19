@@ -222,6 +222,7 @@ class DeliveryTests(unittest.TestCase):
                 patch.object(replay, "iter_reports", side_effect=rows),
                 patch.object(replay, "format_report", return_value="ПРАЙМ"),
                 patch.object(monitor, "load_replay_start", return_value=first),
+                patch.object(monitor, "subscribed_chats", return_value=[8]),
                 patch.object(monitor, "run_next_day", side_effect=lambda *a, **k: replay.run_next_day(*a, path=path, **k)),
                 patch.object(monitor, "pending_deliveries", side_effect=lambda: replay.pending_deliveries(path)),
                 patch.object(monitor, "mark_delivered", side_effect=lambda day: replay.mark_delivered(day, path)),
@@ -246,6 +247,7 @@ class DeliveryTests(unittest.TestCase):
                 patch.object(replay, "iter_reports", side_effect=rows),
                 patch.object(replay, "format_report", return_value="ПРАЙМ"),
                 patch.object(monitor, "load_replay_start", return_value=day),
+                patch.object(monitor, "subscribed_chats", return_value=[8]),
                 patch.object(monitor, "run_next_day", side_effect=lambda *a, **k: replay.run_next_day(*a, path=path, **k)),
                 patch.object(monitor, "pending_deliveries", side_effect=lambda: replay.pending_deliveries(path)),
                 patch.object(monitor, "mark_delivered", side_effect=lambda day: replay.mark_delivered(day, path)),
@@ -263,7 +265,153 @@ class DeliveryTests(unittest.TestCase):
                     self.assertEqual(conn.execute("SELECT COUNT(*) FROM report_payloads").fetchone(), (1,))
 
 
+class ReplayDeliveryIntegrationTests(unittest.TestCase):
+    def setUp(self):
+        folder = Path(self.enterContext(TemporaryDirectory()))
+        self.path = folder / "reports.sqlite3"
+        self.client = Mock(bot_id="test-bot")
+        self.first = date(2026, 8, 23)
+        self.enterContext(patch.object(store, "env", return_value={
+            "PRIME_MONITOR_DB": str(folder / "telegram.sqlite3")
+        }))
+        self.enterContext(patch.object(replay, "format_report", return_value="ПРАЙМ"))
+        self.calculate = self.enterContext(patch.object(replay, "iter_reports", side_effect=self.rows))
+        self.enterContext(patch.object(monitor, "load_replay_start", return_value=self.first))
+        self.enterContext(patch.object(monitor, "run_next_day", side_effect=lambda *a, **k: replay.run_next_day(*a, path=self.path, **k)))
+        self.enterContext(patch.object(monitor, "run_manual_day", side_effect=lambda *a, **k: replay.run_manual_day(*a, path=self.path, **k)))
+        self.enterContext(patch.object(monitor, "pending_deliveries", side_effect=lambda: replay.pending_deliveries(self.path)))
+        self.enterContext(patch.object(monitor, "mark_delivered", side_effect=lambda day: replay.mark_delivered(day, self.path)))
+        self.enterContext(patch.object(monitor, "load_report", side_effect=lambda day, mode: _render(
+            replay.saved_reports(self.path), date.fromisoformat(str(day)) - store.DAY, mode)))
+
+    def rows(self, start, end, **kwargs):
+        yield report_row(day=start), set()
+
+    def subscribe(self, chat=8, command="/subscribe"):
+        bot.handle(self.client, {"message": {"chat": {"type": "private", "id": chat}, "text": command}})
+        self.client.message.reset_mock()
+
+    def test_no_subscribers_then_retry_same_scheduled_day(self):
+        with self.assertRaises(bot.NoSubscribersError):
+            monitor.replay(self.client, "2026-12-19")
+        self.calculate.assert_not_called()
+        self.assertEqual(replay.saved_reports(self.path), [])
+        self.subscribe()
+        self.assertEqual(monitor.replay(self.client, "2026-12-19")["date"], "2026-08-23")
+        self.assertIsNone(monitor.replay(self.client, "2026-12-19"))
+        self.assertEqual(self.client.message.call_count, 1)
+        self.assertEqual(replay.pending_deliveries(self.path), [])
+        self.assertEqual(len(replay.saved_reports(self.path)), 1)
+
+    def test_subscriber_leaves_after_preflight_report_remains_queued(self):
+        self.subscribe()
+        def rows(start, end, **kwargs):
+            self.subscribe(command="/unsubscribe")
+            yield report_row(day=start), set()
+        self.calculate.side_effect = rows
+        with self.assertRaises(bot.NoSubscribersError):
+            monitor.replay(self.client, "2026-12-19")
+        self.assertEqual(replay.pending_deliveries(self.path), ["2026-08-23"])
+        self.subscribe()
+        self.assertIsNone(monitor.replay(self.client, "2026-12-19"))
+        self.assertEqual(self.client.message.call_count, 1)
+        self.assertEqual(replay.pending_deliveries(self.path), [])
+
+    def test_previous_delivery_survives_new_database_failure(self):
+        self.subscribe()
+        self.client.message.side_effect = bot.TelegramError("temporary failure")
+        with self.assertRaises(bot.TelegramError):
+            monitor.replay(self.client, "2026-12-18")
+        self.assertEqual(replay.pending_deliveries(self.path), ["2026-08-23"])
+        self.client.message.side_effect = None
+        self.client.message.reset_mock()
+        self.calculate.side_effect = RuntimeError("database failure")
+        with self.assertRaisesRegex(RuntimeError, "database failure"):
+            monitor.replay(self.client, "2026-12-19")
+        self.assertEqual(self.client.message.call_count, 1)
+        self.assertEqual(replay.pending_deliveries(self.path), [])
+        self.assertEqual(len(replay.saved_reports(self.path)), 1)
+        self.calculate.side_effect = self.rows
+        self.assertEqual(monitor.replay(self.client, "2026-12-19")["date"], "2026-08-24")
+        self.assertEqual(self.client.message.call_count, 2)
+
+    def test_both_failures_preserve_calculation_error_and_queue(self):
+        self.subscribe()
+        self.client.message.side_effect = bot.TelegramError("temporary failure")
+        with self.assertRaises(bot.TelegramError):
+            monitor.replay(self.client, "2026-12-18")
+        self.calculate.side_effect = RuntimeError("database failure")
+        with self.assertRaisesRegex(RuntimeError, "database failure"):
+            monitor.replay(self.client, "2026-12-19")
+        self.assertEqual(replay.pending_deliveries(self.path), ["2026-08-23"])
+        self.assertEqual(len(replay.saved_reports(self.path)), 1)
+
+    def test_retry_alert_only_and_other_chat_is_not_blocked(self):
+        self.subscribe(8)
+        self.subscribe(9)
+        def rows(start, end, **kwargs):
+            row = report_row(day=start)
+            row["new_alerts"] = [{"metric": "ended_subscriptions", "observed": 14000, "expected": 245}]
+            yield row, {"ended_subscriptions"}
+        self.calculate.side_effect = rows
+        def send(chat, body, **kwargs):
+            if chat == 8 and "Аномалия /" in body:
+                raise bot.TelegramError("temporary failure")
+        self.client.message.side_effect = send
+        with self.assertRaises(bot.TelegramError):
+            monitor.replay(self.client, "2026-12-19")
+        self.assertEqual([call.args[0] for call in self.client.message.call_args_list], [8, 8, 9, 9])
+        self.assertEqual(replay.pending_deliveries(self.path), ["2026-08-23"])
+        self.client.message.reset_mock()
+        self.client.message.side_effect = None
+        self.assertIsNone(monitor.replay(self.client, "2026-12-19"))
+        self.client.message.assert_called_once()
+        self.assertEqual(self.client.message.call_args.args[0], 8)
+        self.assertIn("Аномалия /", self.client.message.call_args.args[1])
+        self.assertEqual(replay.pending_deliveries(self.path), [])
+
+    def test_manual_monitor_replay_does_not_skip_scheduled_delivery(self):
+        self.subscribe()
+        monitor.replay(self.client, "2026-12-18")
+        self.assertEqual(monitor.replay()["date"], "2026-08-24")
+        self.assertEqual(self.client.message.call_count, 1)
+        self.assertEqual(monitor.replay(self.client, "2026-12-19")["date"], "2026-08-24")
+        self.assertIsNone(monitor.replay(self.client, "2026-12-19"))
+        self.assertEqual(self.client.message.call_count, 2)
+        self.assertEqual(len(replay.saved_reports(self.path)), 2)
+
+
 class MonitorCommandTests(unittest.TestCase):
+    def test_scheduled_cli_without_subscribers_returns_error(self):
+        with (
+            patch.object(sys, "argv", ["monitor", "replay", "--scheduled", "--send"]),
+            patch.object(monitor, "env", return_value={}),
+            patch.object(monitor, "configure_logging"),
+            patch.object(monitor, "configured_bot", return_value=Mock()),
+            patch.object(monitor, "subscribed_chats", return_value=[]),
+            patch.object(monitor, "run_next_day") as run,
+            self.assertLogs(monitor.LOGGER, level="ERROR") as log,
+        ):
+            self.assertEqual(monitor.main(), 1)
+            self.assertIn("/subscribe", " ".join(log.output))
+            run.assert_not_called()
+
+    def test_manual_send_failure_explains_how_to_retry(self):
+        with (
+            patch.object(sys, "argv", ["monitor", "report", "--date", "2026-08-23", "--send"]),
+            patch.object(monitor, "env", return_value={}),
+            patch.object(monitor, "configure_logging"),
+            patch.object(monitor, "configured_bot", return_value=Mock()),
+            patch.object(monitor, "subscribed_chats", return_value=[8]),
+            patch.object(monitor, "build_day", return_value=report_row()),
+            patch.object(monitor, "save_day"),
+            patch.object(monitor, "load_report", return_value={}),
+            patch.object(monitor, "publish", side_effect=bot.TelegramError("temporary failure")),
+            self.assertLogs(monitor.LOGGER, level="WARNING") as log,
+        ):
+            self.assertEqual(monitor.main(), 1)
+            self.assertIn("report --date 2026-08-23 --send", " ".join(log.output))
+
     def test_demo_cannot_call_working_database_or_bot(self):
         for command in (
             ["replay", "--send"], ["sync", "--start", "2026-08-22", "--end", "2026-08-24"],

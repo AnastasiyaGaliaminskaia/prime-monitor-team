@@ -7,12 +7,14 @@ from pathlib import Path
 
 from .aggregate_cache import AggregateCache
 from .analytics_data import AFTER_LAST_DAY
-from .bot import MOSCOW, TelegramError, configured_bot, publish, subscribed_chats
+from .bot import MOSCOW, NoSubscribersError, configured_bot, publish, subscribed_chats
 from .config import get_engine, load_replay_start
 from .market_data import load_cbr_rate, load_imoex
 from .messages import summary_text
 from .presentation import load_report
-from .replay import mark_delivered, pending_deliveries, run_backfill, run_next_day, save_day, saved_reports
+from .replay import (
+    mark_delivered, pending_deliveries, run_backfill, run_manual_day, run_next_day, save_day, saved_reports,
+)
 from .report import ReportDateError, build_day
 from .store import DAY, env
 
@@ -27,9 +29,26 @@ def configure_logging():
 
 
 def replay(bot=None, scheduled_day=None):
-    """Запустить replay команды и доставить всё, что осталось в очереди."""
-    result = run_next_day(load_replay_start(), cache=AggregateCache(),
-                          run_day=scheduled_day, enqueue_delivery=bot is not None)
+    """Ручной просмотр не двигает рассылку; расчёт и доставка независимы."""
+    if bot is None:
+        result = run_manual_day(load_replay_start(), cache=AggregateCache())
+    else:
+        # Не занимать дату расписания без адресатов. publish повторяет проверку
+        # на случай, если последний подписчик отключился во время расчёта.
+        if not subscribed_chats(bot):
+            raise NoSubscribersError()
+        try:
+            result = run_next_day(load_replay_start(), cache=AggregateCache(),
+                                  run_day=scheduled_day, enqueue_delivery=True)
+        except Exception as error:
+            LOGGER.error("Расчёт очередного дня не завершён (%s); пробуем доставить сохранённые отчёты.",
+                         type(error).__name__)
+            try:
+                _deliver_pending(bot)
+            except Exception as delivery_error:
+                LOGGER.error("Повтор доставки также не завершён (%s).", type(delivery_error).__name__)
+            # Не подменяем исходный сбой расчёта ошибкой доставки.
+            raise
     if result is None:
         LOGGER.info("Нет нового отчёта: день уже обработан или история закончилась")
     else:
@@ -44,14 +63,13 @@ def _deliver_pending(bot):
     for selected in pending_deliveries():
         try:
             publish(bot, load_report(selected, "database"))
-        except TelegramError:
-            failed.append(selected)
-            LOGGER.warning("Отчёт %s остался в очереди Telegram", selected)
-        else:
             mark_delivered(selected)
+        except Exception as error:
+            failed.append(error)
+            LOGGER.warning("Отчёт %s остался в очереди Telegram (%s)", selected, type(error).__name__)
     if failed:
         # Ненулевой код запуска активирует сообщение оператору через OnFailure.
-        raise TelegramError(f"Не завершена доставка отчётов: {', '.join(failed)}")
+        raise failed[0]
 
 
 def connection_issue(error):
@@ -172,6 +190,8 @@ def main():
         if args.send and args.command == "report" and not subscribed_chats(bot):
             parser.error("--send требует хотя бы один чат с /subscribe")
         if args.command == "replay":
+            if args.scheduled and not args.send:
+                parser.error("--scheduled требует --send; без него replay предназначен для ручного просмотра")
             scheduled = datetime.now(MOSCOW).date().isoformat() if args.scheduled else None
             result = replay(bot, scheduled)
             if result:
@@ -180,10 +200,18 @@ def main():
         text = save_day(build_day(args.date, cache=AggregateCache()))
         result = load_report(args.date, "database")
         if bot:
-            publish(bot, result)
+            try:
+                publish(bot, result)
+            except Exception:
+                LOGGER.warning("Ручная доставка отчёта %s не завершена. Повторите report --date %s --send; "
+                               "подтверждённые отправки будут пропущены.", args.date, args.date)
+                raise
         print(json.dumps(result, ensure_ascii=False, allow_nan=False) if args.json else text)
         return 0
     except ReportDateError as error:
+        LOGGER.error("%s", error)
+        return 1
+    except NoSubscribersError as error:
         LOGGER.error("%s", error)
         return 1
     except Exception as error:
